@@ -1,0 +1,2611 @@
+{
+  "name": "Material Flow Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\n-- =========================================================\n-- MATERIALFLOW\n-- Database Schema\n-- =========================================================\n\n-- WARNING: This deletes the entire MaterialFlow schema\nDROP SCHEMA IF EXISTS n8n_project_material_flow CASCADE;\n\n-- =========================================================\n-- SCHEMA AND EXTENSIONS\n-- =========================================================\n\nCREATE SCHEMA n8n_project_material_flow;\n\nCREATE SCHEMA IF NOT EXISTS extensions;\n\nCREATE EXTENSION IF NOT EXISTS pgcrypto\nWITH SCHEMA extensions;\n\nSET search_path TO n8n_project_material_flow;\n\n\n-- =========================================================\n-- ENUM TYPES\n-- =========================================================\n\nCREATE TYPE employee_role AS ENUM (\n    'employee',\n    'manager'\n);\n\nCREATE TYPE department AS ENUM (\n    'warehouse',\n    'procurement',\n    'production'\n);\n\nCREATE TYPE transaction_status AS ENUM (\n    'pending',\n    'approved',\n    'rejected'\n);\n\n\n-- =========================================================\n-- AUTOMATIC UPDATED_AT TRIGGER FUNCTION\n-- =========================================================\n\nCREATE OR REPLACE FUNCTION update_updated_at()\nRETURNS TRIGGER AS $$\nBEGIN\n    NEW.updated_at = NOW();\n    RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\n\n-- =========================================================\n-- EMPLOYEES TABLE\n-- =========================================================\n\nCREATE TABLE employees (\n    id INTEGER GENERATED ALWAYS AS IDENTITY\n        (START WITH 1001) PRIMARY KEY,\n\n    full_name TEXT NOT NULL,\n\n    department department NOT NULL,\n\n    role employee_role NOT NULL DEFAULT 'employee',\n\n    email TEXT UNIQUE,\n\n    pin_hash TEXT NOT NULL,\n\n    is_active BOOLEAN NOT NULL DEFAULT TRUE,\n\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n);\n\nCREATE TRIGGER employees_updated_at\nBEFORE UPDATE ON employees\nFOR EACH ROW\nEXECUTE FUNCTION update_updated_at();\n\n\n-- =========================================================\n-- TRANSACTIONS TABLE\n-- =========================================================\n\nCREATE TABLE transactions (\n    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\n    transaction_number TEXT UNIQUE NOT NULL,\n\n    transaction_type TEXT NOT NULL\n        CHECK (transaction_type IN ('receiving', 'issuance')),\n\n    -- Employee who submitted the transaction\n    employee_id INTEGER NOT NULL\n        REFERENCES employees(id),\n\n    -- Warehouse for receiving;\n    -- requesting department for issuance\n    department department NOT NULL,\n\n    -- Receiving details\n    supplier TEXT,\n    purchase_order TEXT,\n\n    -- Issuance details\n    requester TEXT,\n    work_order TEXT,\n\n    transaction_date DATE NOT NULL DEFAULT CURRENT_DATE,\n\n    notes TEXT,\n\n    status transaction_status NOT NULL DEFAULT 'pending',\n\n    -- Approval details\n    reviewed_by INTEGER REFERENCES employees(id),\n    reviewed_at TIMESTAMPTZ,\n\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    -- Business rules\n    CONSTRAINT transaction_decision_consistent\n    CHECK (\n        (\n            status = 'pending'\n            AND reviewed_by IS NULL\n            AND reviewed_at IS NULL\n        )\n        OR\n        (\n            status = 'approved'\n            AND reviewed_by IS NOT NULL\n            AND reviewed_at IS NOT NULL\n        )\n        OR\n        (\n            status = 'rejected'\n            AND reviewed_by IS NOT NULL\n            AND reviewed_at IS NOT NULL\n        )\n    ),\n\n    CONSTRAINT receiving_department_check\n    CHECK (\n        transaction_type <> 'receiving'\n        OR department = 'warehouse'\n    )\n);\n\n\n-- =========================================================\n-- TRANSACTION NUMBER GENERATION\n-- =========================================================\n\nCREATE SEQUENCE transaction_number_seq START WITH 1;\n\nCREATE OR REPLACE FUNCTION generate_transaction_number()\nRETURNS TRIGGER AS $$\nBEGIN\n    NEW.transaction_number :=\n        CASE NEW.transaction_type\n            WHEN 'receiving' THEN 'RCV'\n            WHEN 'issuance' THEN 'ISS'\n        END\n        || '-'\n        || TO_CHAR(NEW.transaction_date, 'YYYYMMDD')\n        || '-'\n        || LPAD(\n            NEXTVAL(\n                'n8n_project_material_flow.transaction_number_seq'\n            )::TEXT,\n            4,\n            '0'\n        );\n\n    RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE TRIGGER set_transaction_number\nBEFORE INSERT ON transactions\nFOR EACH ROW\nEXECUTE FUNCTION generate_transaction_number();\n\nCREATE TRIGGER transactions_updated_at\nBEFORE UPDATE ON transactions\nFOR EACH ROW\nEXECUTE FUNCTION update_updated_at();\n\n\n-- =========================================================\n-- MATERIALS TABLE\n-- =========================================================\n\nCREATE SEQUENCE material_code_seq START WITH 1;\n\nCREATE TABLE materials (\n    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\n    material_code TEXT UNIQUE NOT NULL DEFAULT (\n        'MAT-' || LPAD(\n            NEXTVAL('material_code_seq')::TEXT,\n            5,\n            '0'\n        )\n    ),\n\n    name TEXT NOT NULL,\n\n    description TEXT,\n\n    unit TEXT NOT NULL,\n\n    current_stock NUMERIC(14,2) NOT NULL DEFAULT 0,\n\n    reorder_level NUMERIC(14,2) NOT NULL DEFAULT 0,\n\n    is_active BOOLEAN NOT NULL DEFAULT TRUE,\n\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    CONSTRAINT materials_name_not_empty\n        CHECK (TRIM(name) <> ''),\n\n    CONSTRAINT materials_unit_not_empty\n        CHECK (TRIM(unit) <> ''),\n\n    CONSTRAINT materials_stock_nonnegative\n        CHECK (current_stock >= 0),\n\n    CONSTRAINT materials_reorder_nonnegative\n        CHECK (reorder_level >= 0)\n);\n\n-- Prevent duplicate material names regardless of\n-- letter casing or surrounding whitespace\nCREATE UNIQUE INDEX materials_name_unique\nON materials (LOWER(TRIM(name)));\n\nCREATE TRIGGER materials_updated_at\nBEFORE UPDATE ON materials\nFOR EACH ROW\nEXECUTE FUNCTION update_updated_at();\n\n\n-- =========================================================\n-- TRANSACTION ITEMS TABLE\n-- =========================================================\n\nCREATE TABLE transaction_items (\n    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\n    transaction_id BIGINT NOT NULL\n        REFERENCES transactions(id)\n        ON DELETE CASCADE,\n\n    material_id BIGINT NOT NULL\n        REFERENCES materials(id),\n\n    quantity NUMERIC(14,2) NOT NULL,\n\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    CONSTRAINT unique_transaction_material\n        UNIQUE (transaction_id, material_id),\n\n    CONSTRAINT transaction_item_quantity_positive\n        CHECK (quantity > 0)\n);\n\n\n-- =========================================================\n-- APPROVAL TOKENS TABLE\n-- =========================================================\n\nCREATE TABLE approval_tokens (\n    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\n    transaction_id BIGINT NOT NULL\n        REFERENCES transactions(id)\n        ON DELETE CASCADE,\n\n    recipient_user_id BIGINT NOT NULL\n        REFERENCES employees(id),\n\n    -- SHA-256 hash of the original random token\n    token_hash TEXT NOT NULL UNIQUE,\n\n    -- Action permitted by this token\n    action TEXT NOT NULL\n        CHECK (action IN ('approve', 'reject')),\n\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\n    expires_at TIMESTAMPTZ NOT NULL,\n\n    -- NULL means the token has not been used\n    used_at TIMESTAMPTZ,\n\n    CONSTRAINT approval_token_expiration\n        CHECK (expires_at > created_at)\n);\n\n\n-- =========================================================\n-- SAMPLE DATA\n-- =========================================================\n\n-- Sample employees\nINSERT INTO employees (\n    full_name,\n    department,\n    role,\n    email,\n    pin_hash\n)\nVALUES\n(\n    'John Smith',\n    'warehouse',\n    'employee',\n    'worker@example.com',\n    extensions.crypt(\n        '123456',\n        extensions.gen_salt('bf', 12)\n    )\n),\n(\n    'Mary Johnson',\n    'warehouse',\n    'manager',\n    'manager@example.com',\n    extensions.crypt(\n        '123456',\n        extensions.gen_salt('bf', 12)\n    )\n),\n(\n    'David Brown',\n    'production',\n    'employee',\n    'david@example.com',\n    extensions.crypt(\n        '123456',\n        extensions.gen_salt('bf', 12)\n    )\n);\n\n\n-- Sample materials\nINSERT INTO materials (\n    name,\n    unit,\n    current_stock,\n    reorder_level\n)\nVALUES\n    ('Steel Tube', 'pcs', 10, 10),\n    ('Steel Plate', 'pcs', 10, 10),\n    ('Copper Wire', 'rolls', 10, 5),\n    ('Aluminum Bar', 'pcs', 10, 10),\n    ('Stainless Steel Sheet', 'pcs', 10, 5),\n    ('Welding Rod', 'boxes', 10, 5),\n    ('Hex Bolt M10', 'pcs', 10, 50),\n    ('Industrial Paint', 'gallons', 0, 5);\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        -752,
+        32
+      ],
+      "id": "ae0eb7f5-9ec8-44b2-b6d9-d74f020d9574",
+      "name": "Database",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  id,\n  material_code,           \n  name,           \n  unit       \nFROM n8n_project_material_flow.materials       \nWHERE is_active = TRUE       \nORDER BY name ASC;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        -80,
+        -192
+      ],
+      "id": "f78d0441-1557-49e0-a9d7-bd547f5abaf6",
+      "name": "Get Materials",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "materials",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        144,
+        -192
+      ],
+      "id": "d45b1a28-dd63-48f3-a76a-55b9281838b4",
+      "name": "Aggregate"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a4486173-84f0-4cfb-86c2-0420169fcff5",
+              "name": "materials",
+              "value": "={{ JSON.parse($('Get Cache').first().json.materials_cache.trim()) }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        368,
+        -384
+      ],
+      "id": "7dadd4d3-ea84-443a-9c8d-79020074eba6",
+      "name": "Parse cache"
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "material-flow:materials",
+        "value": "={{ JSON.stringify($json.materials) }}",
+        "expire": true,
+        "ttl": 10
+      },
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        368,
+        -192
+      ],
+      "id": "b72b595d-2475-49e8-bdfd-adac591db687",
+      "name": "Cache Materials",
+      "credentials": {
+        "redis": {
+          "id": "7LhxKreZamTvXf7X",
+          "name": "local redis"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "propertyName": "materials_cache",
+        "key": "material-flow:materials",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        -528,
+        -288
+      ],
+      "id": "eac1ff56-91c1-4ace-afd4-d5249aee7c85",
+      "name": "Get Cache",
+      "credentials": {
+        "redis": {
+          "id": "7LhxKreZamTvXf7X",
+          "name": "local redis"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "257f0c3c-6a18-4b66-a9d2-cfb8df16ad46",
+              "leftValue": "={{ $json.materials_cache }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        -304,
+        -288
+      ],
+      "id": "11fc3b59-c518-420b-a137-3a0eded0f811",
+      "name": "Have Cache?"
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{\n  {\n    success: true,\n    materials: $json.materials\n  }\n}}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        592,
+        -288
+      ],
+      "id": "9de6394f-c5da-43f0-87ef-f5f70c4d4779",
+      "name": "Return Materials"
+    },
+    {
+      "parameters": {
+        "path": "material-flow/api/materials",
+        "responseMode": "lastNode",
+        "responseData": "allEntries",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -752,
+        -288
+      ],
+      "id": "234ce490-14de-495a-ac40-fd78092cc67e",
+      "name": "Get Materials (Get)",
+      "webhookId": "c4da7ede-9a1a-457d-8692-9e384422095b"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "/material-flow/api/transactions",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -752,
+        736
+      ],
+      "id": "ded22d50-6631-434a-b988-90464f9280cb",
+      "name": "Submit Form (Post)",
+      "webhookId": "33f74373-58ff-40c7-bc58-d526219369ce"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body ?? {};\nconst errors = [];\n\nconst validTypes = [\"receiving\", \"issuance\"];\n\n// Validate transaction type\nif (!validTypes.includes(body.transaction_type)) {\n  errors.push(\"Invalid transaction type.\");\n}\n\n// Validate employee number\nif (\n  body.employee_id === undefined ||\n  body.employee_id === null ||\n  !String(body.employee_id).trim()\n) {\n  errors.push(\"Employee number is required.\");\n}\n\n// Validate employee PIN\nif (\n  body.employee_pin === undefined ||\n  body.employee_pin === null ||\n  !String(body.employee_pin).trim()\n) {\n  errors.push(\"Employee PIN is required.\");\n}\n\n// Validate date\nif (!body.date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(body.date)) {\n  errors.push(\"A valid transaction date is required.\");\n} else {\n  const date = new Date(`${body.date}T00:00:00Z`);\n\n  if (\n    Number.isNaN(date.getTime()) ||\n    date.toISOString().slice(0, 10) !== body.date\n  ) {\n    errors.push(\"Transaction date is invalid.\");\n  }\n}\n\n// Validate transaction-specific fields\nif (body.transaction_type === \"receiving\") {\n  if (!body.supplier || !String(body.supplier).trim()) {\n    errors.push(\"Supplier is required.\");\n  }\n}\n\nif (body.transaction_type === \"issuance\") {\n  if (!body.department || !String(body.department).trim()) {\n    errors.push(\"Department is required.\");\n  }\n\n  if (!body.requester || !String(body.requester).trim()) {\n    errors.push(\"Requester is required.\");\n  }\n}\n\n// Validate materials\nif (!Array.isArray(body.items) || body.items.length === 0) {\n  errors.push(\"At least one material is required.\");\n} else {\n  const seenCodes = new Set();\n  const seenNewNames = new Set();\n\n  body.items.forEach((item, index) => {\n    const label = `Material ${index + 1}`;\n\n    if (!item || typeof item !== \"object\" || Array.isArray(item)) {\n      errors.push(`${label}: Invalid material data.`);\n      return;\n    }\n\n    const code = item.material_code;\n\n    // Validate material name\n    if (!item.name || !String(item.name).trim()) {\n      errors.push(`${label}: Material name is required.`);\n    }\n\n    // Validate unit\n    if (!item.unit || !String(item.unit).trim()) {\n      errors.push(`${label}: Unit is required.`);\n    }\n\n    // Validate quantity\n    const quantity = item.quantity;\n\n    if (\n      typeof quantity !== \"number\" ||\n      !Number.isFinite(quantity) ||\n      quantity <= 0\n    ) {\n      errors.push(`${label}: Quantity must be a positive number.`);\n    }\n\n    // Validate existing vs new material\n    const id = item.id;\n    const hasId = id !== null && id !== undefined && String(id).trim() !== \"\";\n    \n    if (hasId) {\n      const materialId = Number(id);\n    \n      if (\n        !/^[1-9]\\d*$/.test(String(id).trim()) ||\n        !Number.isSafeInteger(materialId)\n      ) {\n        errors.push(`${label}: Invalid material ID.`);\n      }\n    }\n    \n    if (body.transaction_type === \"issuance\" && !hasId) {\n      errors.push(`${label}: New materials cannot be included in issuance.`);\n    } else if (code !== null && code !== undefined) {\n      if (typeof code !== \"string\" || !code.trim()) {\n        errors.push(`${label}: Invalid material code.`);\n      } else {\n        const normalizedCode = code.trim().toUpperCase();\n    \n        if (seenCodes.has(normalizedCode)) {\n          errors.push(`${label}: Duplicate material code.`);\n        }\n    \n        seenCodes.add(normalizedCode);\n      }\n    } else if (item.name && String(item.name).trim()) {\n      const normalizedName = String(item.name)\n        .trim()\n        .toLowerCase();\n    \n      if (seenNewNames.has(normalizedName)) {\n        errors.push(`${label}: Duplicate new material name.`);\n      }\n    \n      seenNewNames.add(normalizedName);\n    }\n  });\n}\n\n// Return validation result\nreturn [{\n  json: {\n    valid: errors.length === 0,\n    errors,\n    body\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -304,
+        736
+      ],
+      "id": "496c4427-3530-43d4-8ea4-26ccad1e490a",
+      "name": "Validate Input fields"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "599ccd48-4b78-4e61-81b7-d00a7f033c23",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        -80,
+        736
+      ],
+      "id": "93c5e39f-c994-4f69-a087-b68060a29e17",
+      "name": "Valid Fields?"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"message\": \"Validation failed\",\n  \"errors\": \"{{ $json.errors }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        144,
+        832
+      ],
+      "id": "7296f486-89b8-43f3-b1bf-ee19fb880bed",
+      "name": "Return Field Error (400)"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH verified AS (\n    SELECT\n        id,\n        full_name,\n        department,\n        email\n    FROM n8n_project_material_flow.employees\n    WHERE id = $1\n      AND pin_hash = extensions.crypt($2, pin_hash)\n      AND is_active = TRUE\n      AND department = 'warehouse'\n    LIMIT 1\n)\nSELECT\n    EXISTS (SELECT 1 FROM verified) AS valid,\n    (SELECT id FROM verified) AS id,\n    (SELECT full_name FROM verified) AS full_name,\n    (SELECT department FROM verified) AS department;",
+        "options": {
+          "queryReplacement": "={{ $json.body.employee_id }},\n{{ $json.body.employee_pin}}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        144,
+        640
+      ],
+      "id": "26745624-7a85-41cc-8f15-0e66692b4de5",
+      "name": "Validate Employee",
+      "alwaysOutputData": false,
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "0103750f-0fed-4794-b032-3cc9828480e5",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        368,
+        640
+      ],
+      "id": "cf9d7001-55ce-4327-9528-c83e6d002869",
+      "name": "Authorized?"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"success\": false,\n  \"message\": \"Incorrect Employee ID or PIN \"\n}",
+        "options": {
+          "responseCode": 403
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        592,
+        736
+      ],
+      "id": "dd50b5a3-7a91-47ee-9564-a3d92e811fee",
+      "name": "Return Unauthorized (403)"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": {{ $json.success }},\n  \"message\": \"Material name(s) already exists\",\n  \"errors\": {{ JSON.stringify($json.errors) }}\n}",
+        "options": {
+          "responseCode": 409
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1488,
+        448
+      ],
+      "id": "99ed0507-8c20-4680-a51f-5e44e5866c65",
+      "name": "Return duplicate material (409)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "20b03ca5-6816-4cd3-baf8-d9eda3a2afac",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1264,
+        352
+      ],
+      "id": "b1408373-262b-4ca2-9d2c-1fb797219d18",
+      "name": "Valid materials?"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH incoming AS (\n    SELECT *\n    FROM jsonb_to_recordset($1::jsonb)\n    AS x(\n        name TEXT,\n        unit TEXT,\n        quantity NUMERIC\n    )\n),\n\nduplicate_names AS (\n    -- Names already present in the database\n    SELECT DISTINCT i.name\n    FROM incoming i\n    JOIN n8n_project_material_flow.materials m\n      ON LOWER(TRIM(m.name)) = LOWER(TRIM(i.name))\n\n    UNION\n\n    -- Duplicate names within the submitted batch\n    SELECT MIN(name)\n    FROM incoming\n    GROUP BY LOWER(TRIM(name))\n    HAVING COUNT(*) > 1\n),\n\ninserted AS (\n    INSERT INTO n8n_project_material_flow.materials (\n        name,\n        unit,\n        current_stock,\n        reorder_level,\n        is_active\n    )\n    SELECT\n        i.name,\n        i.unit,\n        0,\n        0,\n        TRUE\n    FROM incoming i\n    WHERE NOT EXISTS (\n        SELECT 1 FROM duplicate_names\n    )\n    RETURNING\n        id,\n        material_code,\n        name,\n        unit,\n        current_stock,\n        reorder_level,\n        is_active\n)\n\nSELECT\n    NOT EXISTS (\n        SELECT 1 FROM duplicate_names\n    ) AS success,\n\n    CASE\n        WHEN EXISTS (SELECT 1 FROM duplicate_names)\n        THEN 'Material name(s) already exists'\n        ELSE 'Materials inserted successfully'\n    END AS message,\n\n    COALESCE(\n        (SELECT JSONB_AGG(name) FROM duplicate_names),\n        '[]'::jsonb\n    ) AS errors,\n\n    COALESCE(\n        (SELECT JSONB_AGG(\n            JSONB_BUILD_OBJECT(\n                'id', id,\n                'material_code', material_code,\n                'name', name,\n                'unit', unit,\n                'current_stock', current_stock,\n                'reorder_level', reorder_level,\n                'is_active', is_active\n            )\n        ) FROM inserted),\n        '[]'::jsonb\n    ) AS inserted_materials,\n\n    (SELECT COUNT(*) FROM inserted) AS inserted_count;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.new_materials) }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1040,
+        352
+      ],
+      "id": "375be7e9-f255-4476-9e85-c3cc6b90f466",
+      "name": "Create new materials",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $('Validate Input fields').first().json.body.items;\n\nconst existingMaterials = items.filter(\n  item => item.material_code !== null\n);\n\nconst newMaterials = items.filter(\n  item => item.material_code === null\n);\n\nreturn [{\n  json: {\n    existing_materials: existingMaterials,\n    new_materials: newMaterials\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        816,
+        352
+      ],
+      "id": "59e213f5-dca6-4bfc-9ecd-375fff4cdb42",
+      "name": "Group materials"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "09de0ddf-0463-463e-a8fd-0193ec9e9ff1",
+              "leftValue": "={{ $('Validate Input fields').item.json.body.transaction_type }}",
+              "rightValue": "receiving",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        592,
+        544
+      ],
+      "id": "2d683808-9ce1-498d-9d49-e838b46b5e00",
+      "name": "Receiving?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const existing = $('Group materials').first().json.existing_materials;\nconst inserted = $('Create new materials').first().json.inserted_materials;\nconst submitted = $('Validate Input fields').first().json.body.items;\n\nconst materials = [\n  ...existing,\n  ...inserted\n].map(item => {\n  const original = submitted.find(\n    x => x.name.trim().toLowerCase() === item.name.trim().toLowerCase()\n  );\n\n  return {\n    material_id: Number(item.id),\n    quantity: Number(original?.quantity ?? item.quantity)\n  };\n});\n\nreturn [{\n  json: {\n    materials\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1712,
+        256
+      ],
+      "id": "4c13c35e-ee4d-48c7-849a-73374762cf2e",
+      "name": "Prepare Items"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO n8n_project_material_flow.transaction_items (\n    transaction_id,\n    material_id,\n    quantity\n)\nSELECT\n    $1,\n    i.material_id,\n    i.quantity\nFROM jsonb_to_recordset($2::jsonb)\nAS i(\n    material_id BIGINT,\n    quantity NUMERIC(14,2)\n)\nRETURNING\n    id,\n    transaction_id,\n    material_id,\n    quantity;",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Create rcv transaction').first().json.id,\n  JSON.stringify($json.materials)\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1936,
+        256
+      ],
+      "id": "c5ed2d2d-edd4-4aee-99ec-cd2e2e63684e",
+      "name": "Create transaction items",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.limit",
+      "typeVersion": 1,
+      "position": [
+        2160,
+        352
+      ],
+      "id": "fbc21453-6169-4ba6-86ef-ef4985e91de8",
+      "name": "Limit"
+    },
+    {
+      "parameters": {
+        "action": "generate",
+        "dataPropertyName": "approval_token",
+        "encodingType": "hex"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        2832,
+        352
+      ],
+      "id": "fb4243fa-0dd5-4ab3-a0a4-b68852d5050a",
+      "name": "Generate Approval Token"
+    },
+    {
+      "parameters": {
+        "action": "generate",
+        "dataPropertyName": "rejection_token",
+        "encodingType": "hex"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        3056,
+        352
+      ],
+      "id": "21f073dc-811b-4235-90f1-bc3465da3ef7",
+      "name": "Generate Rejection Token"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO n8n_project_material_flow.approval_tokens (\n    transaction_id,\n    recipient_user_id, \n    token_hash,\n    action,\n    expires_at\n)\nVALUES\n(\n    $1,\n    $2,\n    encode(extensions.digest($3, 'sha256'), 'hex'),\n    'approve',\n    NOW() + INTERVAL '24 hours'\n),\n(\n    $1,\n    $2,\n    encode(extensions.digest($4, 'sha256'), 'hex'),\n    'reject',\n    NOW() + INTERVAL '24 hours'\n);",
+        "options": {
+          "queryReplacement": "={{ [ \n$('Transaction').item.json.transaction_id,\n$('Get Warehouse Manager').item.json.id,\n$json.approval_token,\n$json.rejection_token,\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        3280,
+        352
+      ],
+      "id": "4d8502e5-9595-4ca8-84cc-240337c10e03",
+      "name": "Save Hash",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO n8n_project_material_flow.transactions (\n    transaction_type,\n    employee_id,\n    department,\n    supplier,\n    purchase_order,\n    transaction_date,\n    notes\n)\nVALUES (\n    'receiving',\n    $1,\n    'warehouse',\n    $2,\n    $3,\n    $4,\n    $5\n)\nRETURNING\n    id,\n    transaction_number,\n    transaction_type,\n    employee_id,\n    department,\n    supplier,\n    purchase_order,\n    transaction_date,\n    status;",
+        "options": {
+          "queryReplacement": "={{ [\n$('Authorized?').item.json.id,\n$('Validate Input fields').item.json.body.supplier,\n$('Validate Input fields').item.json.body.purchase_order,\n$('Validate Input fields').item.json.body.date,\n$('Validate Input fields').item.json.body.notes\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1488,
+        256
+      ],
+      "id": "0eadd147-d757-4cc8-a2e1-f4c1a8a77b0d",
+      "name": "Create rcv transaction",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SET search_path TO n8n_project_material_flow;\n\n\nWITH raw_items AS MATERIALIZED (\n    SELECT material_id, quantity\n    FROM jsonb_to_recordset($7::JSONB)\n        AS x(material_id BIGINT, quantity NUMERIC)\n),\n\n-- Aggregate duplicate material requests\nrequested AS MATERIALIZED (\n    SELECT\n        material_id,\n        SUM(quantity) AS requested_qty\n    FROM raw_items\n    GROUP BY material_id\n),\n\n-- Validate input quantities\ninput_validation AS (\n    SELECT\n        COUNT(*) AS total_items,\n        COUNT(*) FILTER (\n            WHERE material_id IS NULL\n               OR quantity IS NULL\n               OR quantity <= 0\n        ) AS invalid_count\n    FROM raw_items\n),\n\n-- Lock requested material rows\nlocked AS MATERIALIZED (\n    SELECT\n        m.id,\n        m.material_code,\n        m.name,\n        m.current_stock,\n        r.requested_qty\n    FROM requested r\n    JOIN materials m\n        ON m.id = r.material_id\n    ORDER BY m.id\n    FOR UPDATE OF m\n),\n\n-- Check all requested materials\nvalidation AS (\n    SELECT\n        iv.total_items,\n        iv.invalid_count,\n\n        (SELECT COUNT(*) FROM requested) AS requested_count,\n        (SELECT COUNT(*) FROM locked) AS locked_count,\n\n        COALESCE(\n            (\n                SELECT BOOL_AND(\n                    current_stock >= requested_qty\n                )\n                FROM locked\n            ),\n            FALSE\n        ) AS enough_stock\n\n    FROM input_validation iv\n),\n\n-- Deduct stock only when everything is valid\nupdated_materials AS (\n    UPDATE materials m\n    SET\n        current_stock = m.current_stock - l.requested_qty,\n        updated_at = NOW()\n    FROM locked l\n    CROSS JOIN validation v\n    WHERE m.id = l.id\n      AND v.total_items > 0\n      AND v.invalid_count = 0\n      AND v.requested_count = v.locked_count\n      AND v.enough_stock\n    RETURNING m.id\n),\n\n-- Create issuance transaction\ninserted_transaction AS (\n    INSERT INTO transactions (\n        transaction_type,\n        employee_id,\n        department,\n        requester,\n        work_order,\n        transaction_date,\n        notes,\n        status\n    )\n    SELECT\n        'issuance',\n        $1::INTEGER,\n        $2::department,\n        $3,\n        $4,\n        COALESCE($5::DATE, CURRENT_DATE),\n        $6,\n        'pending'::transaction_status\n\n    FROM validation v\n    CROSS JOIN (\n        SELECT COUNT(*) AS updated_count\n        FROM updated_materials\n    ) u\n\n    WHERE v.total_items > 0\n      AND v.invalid_count = 0\n      AND v.requested_count = v.locked_count\n      AND v.enough_stock\n      AND u.updated_count = v.requested_count\n\n    RETURNING id, transaction_number, status\n),\n\n-- Create transaction items\ninserted_items AS (\n    INSERT INTO transaction_items (\n        transaction_id,\n        material_id,\n        quantity\n    )\n    SELECT\n        t.id,\n        r.material_id,\n        r.requested_qty\n    FROM inserted_transaction t\n    CROSS JOIN requested r\n    RETURNING id\n)\n\n-- Return execution result\nSELECT\n    CASE\n        WHEN v.total_items = 0\n            THEN 'NO_ITEMS'\n\n        WHEN v.invalid_count > 0\n            THEN 'INVALID_QUANTITY'\n\n        WHEN v.requested_count <> v.locked_count\n            THEN 'MATERIAL_NOT_FOUND'\n\n        WHEN NOT v.enough_stock\n            THEN 'INSUFFICIENT_STOCK'\n\n        WHEN t.id IS NOT NULL\n            THEN 'SUCCESS'\n\n        ELSE 'FAILED'\n    END AS status,\n\n    t.id AS transaction_id,\n    t.transaction_number,\n    t.status AS transaction_status,\n\n    (SELECT COUNT(*) FROM inserted_items) AS inserted_item_count,\n\n    COALESCE(\n        (\n            SELECT JSONB_AGG(\n                JSONB_BUILD_OBJECT(\n                    'material_id', id,\n                    'material_code', material_code,\n                    'name', name,\n                    'requested_qty', requested_qty,\n                    'available_stock', current_stock,\n                    'remaining_stock', current_stock - requested_qty,\n                    'sufficient', current_stock >= requested_qty\n                )\n                ORDER BY id\n            )\n            FROM locked\n        ),\n        '[]'::JSONB\n    ) AS materials\n\nFROM validation v\nLEFT JOIN inserted_transaction t ON TRUE;\n\n",
+        "options": {
+          "queryReplacement": "={{ [\n$('Authorized?').item.json.id,\n$('Validate Input fields').item.json.body.department,\n$('Validate Input fields').item.json.body.requester,\n$('Validate Input fields').item.json.body.work_order,\n$('Validate Input fields').item.json.body.date,\n$('Validate Input fields').item.json.body.notes,\nJSON.stringify($json.materials)\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1712,
+        640
+      ],
+      "id": "79047865-fe5c-4ebf-8c7f-56a2ee4573be",
+      "name": "Create iss transaction",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{\n  $('Create rcv transaction').isExecuted\n    ? {\n        transaction_id: $('Create rcv transaction').first().json.id,\n        transaction_number: $('Create rcv transaction').first().json.transaction_number\n      }\n    : {\n        transaction_id: $('Create iss transaction').first().json.transaction_id,\n        transaction_number: $('Create iss transaction').first().json.transaction_number\n      }\n}}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2384,
+        352
+      ],
+      "id": "c2042081-6735-48f5-80df-9d385228bd7b",
+      "name": "Transaction"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"message\": \"{{ $json.message }}\"\n} ",
+        "options": {
+          "responseCode": 403
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1488,
+        832
+      ],
+      "id": "652ab497-acf5-454c-b975-f6e4f00bc651",
+      "name": "Return Not Allowed"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $('Validate Input fields').first().json.body.items;\n\nconst newMaterials = items.filter(\n  item => item.material_code === null\n);\n\nif (newMaterials.length > 0) {\n  return [{\n    json: {\n      success: false,\n      status: 'NEW_MATERIALS_NOT_ALLOWED',\n      message: 'Issuance cannot proceed because one or more materials are not registered in the inventory.',\n      new_materials: newMaterials\n    }\n  }];\n}\n\nconst existingMaterials = items.filter(\n  item => item.material_code !== null\n);\n\nreturn [{\n  json: {\n    success: true,\n    existing_materials: existingMaterials\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        736
+      ],
+      "id": "2e99d65f-4d5d-433c-bb21-346210e3aa8e",
+      "name": "Validate Materials"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "494090e6-89a1-4a4b-b487-0606a9537f95",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1264,
+        736
+      ],
+      "id": "4c4a8525-538f-4b65-a68b-486b6d0128a4",
+      "name": "Valid?"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $input.first().json.existing_materials;\n\nreturn [{\n  json: {\n    materials: items.map(item => ({\n      material_id: item.id,\n      quantity: Number(item.quantity)\n    }))\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1488,
+        640
+      ],
+      "id": "80386f88-c9c1-4597-8e2a-4783a75bd709",
+      "name": "Prepare Material Fields"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst result = $input.first().json;\n\nconst messages = {\n  NO_ITEMS: 'No materials were provided for this issuance.',\n  INVALID_QUANTITY: 'One or more requested quantities are invalid.',\n  MATERIAL_NOT_FOUND: 'One or more requested materials could not be found.',\n  INSUFFICIENT_STOCK: 'Insufficient stock for one or more requested materials.',\n  FAILED: 'Unable to process the issuance. Please try again.'\n};\n\nreturn [{\n  json: {\n    success: false,\n    status: result.status,\n    message: messages[result.status] || 'An unexpected error occurred.',\n    materials: result.materials || []\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        688
+      ],
+      "id": "6b9cdc33-df15-4bf3-8062-464af2201b7e",
+      "name": "Format Error"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"message\": \"{{ $json.message }}\",\n  \"errors\": {{ JSON.stringify(\n    ($json.materials ?? []).map(material =>\n      `${material.name}: Requested ${material.requested_qty}, Available ${material.available_stock}`\n    )\n  ) }}\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2384,
+        688
+      ],
+      "id": "f6e91bdf-f07e-4fdb-99b1-a8cbe5c804cf",
+      "name": "Return Error"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "5f94b688-c165-473d-89d0-ff42fd3ab183",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "SUCCESS",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1936,
+        640
+      ],
+      "id": "5a8e7f68-abb9-47a4-9181-ba6bbbd7ba3e",
+      "name": "Created?"
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "=\n{{\n  ({\n    transaction_number: String($('Transaction').first().json.transaction_number ?? ''),\n\n    transaction_type: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.transaction_type ?? ''\n      : '',\n\n    department: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.department ?? ''\n      : '',\n\n    employee_name: $('Validate Employee').isExecuted\n      ? $('Validate Employee').first().json.full_name ?? ''\n      : '',\n\n    transaction_date: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.date ?? ''\n      : '',\n\n    supplier: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.supplier ?? ''\n      : '',\n\n    requester: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.requester ?? ''\n      : '',\n\n    purchase_order: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.purchase_order ?? ''\n      : '',\n\n    work_order: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.work_order ?? ''\n      : '',\n\n    notes: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.notes ?? ''\n      : '',\n\n    items: $('Valid Fields?').isExecuted\n      ? $('Valid Fields?').first().json.body.items ?? []\n      : [],\n\n    attachments: [],\n\n    approve_url: $('Generate Approval Token').isExecuted\n      ? 'https://automationabc.com/webhook/material-flow/api/approval?token=' + $('Generate Approval Token').first().json.approval_token\n      : '',\n\n    reject_url: $('Generate Rejection Token').isExecuted\n      ? 'https://automationabc.com/webhook/material-flow/api/approval?token=' + $('Generate Rejection Token').first().json.rejection_token\n      : ''\n  })\n}}\n",
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3728,
+        352
+      ],
+      "id": "d7e9610c-b857-42ba-8f32-1700550c329f",
+      "name": "Prepare Fields"
+    },
+    {
+      "parameters": {
+        "path": "material-flow/api/approval",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -752,
+        1488
+      ],
+      "id": "d839fff8-17b9-4e2e-809c-95bc24cd927a",
+      "name": "Approvals (Get)",
+      "webhookId": "c4da7ede-9a1a-457d-8692-9e384422095b"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"message\": \"{{ $json.message }}\",\n  \"errors\": \"{{ $json.error }}\"\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -80,
+        1584
+      ],
+      "id": "5466a33d-3fde-4d76-8d9b-1f18358c5a9c",
+      "name": "Return Token Error"
+    },
+    {
+      "parameters": {
+        "jsCode": "const token = $input.first().json.query?.token;\n\nconst valid =\n  typeof token === 'string' &&\n  /^[a-fA-F0-9]{32}$/.test(token);\n\nreturn [{\n  json: {\n    success: valid,\n    message: valid\n      ? 'Approval token format is valid.'\n      : 'Invalid or missing approval token.',\n    error: valid\n      ? null\n      : 'Token must be exactly 32 hexadecimal characters.'\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -528,
+        1488
+      ],
+      "id": "0a7f82c3-fac1-4b4d-b64f-40813e82ea8e",
+      "name": "Validate Token"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "6ebadeed-14b0-44a0-af7d-2dc856e7d304",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        -304,
+        1488
+      ],
+      "id": "8d77c2eb-b2f6-4fcf-a6ea-0cd706c3cb02",
+      "name": "Valid Format?"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    at.id AS approval_token_id,\n    at.transaction_id,\n    at.recipient_user_id,\n    at.action,\n    at.expires_at,\n    t.transaction_number,\n    t.transaction_type,\n    e.email as worker_email\nFROM n8n_project_material_flow.approval_tokens at\nJOIN n8n_project_material_flow.transactions t\n    ON t.id = at.transaction_id\nJOIN n8n_project_material_flow.employees e\n    ON e.id = t.employee_id\nWHERE at.token_hash = encode(\n    extensions.digest($1, 'sha256'),\n    'hex'\n)\nAND at.expires_at > NOW()\nAND at.used_at IS NULL;",
+        "options": {
+          "queryReplacement": "={{ [\n$('Approvals (Get)').item.json.query.token\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        -80,
+        1392
+      ],
+      "id": "45373dc7-9f34-49eb-a7d1-bb8593850978",
+      "name": "Validate Approval",
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "e1c5797c-0cd3-4107-a100-aee26b3e117a",
+              "leftValue": "={{ $json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        144,
+        1392
+      ],
+      "id": "f68823c0-c759-4f5e-a5db-e6b4d82db9d3",
+      "name": "Valid Approval?"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: {\n    success: false,\n    message: 'Invalid or expired approval token.',\n    error: 'The approval token is invalid, expired, or has already been used.'\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1264,
+        1616
+      ],
+      "id": "59210366-f7d8-4600-a054-1066de435f9f",
+      "name": "Prepare Fields for error"
+    },
+    {
+      "parameters": {
+        "html": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>MaterialFlow - Request Error</title>\n</head>\n\n<body style=\"margin:0;padding:0;background:#f4f4f4;font-family:Arial,Helvetica,sans-serif;color:#333;\">\n\n  <div style=\"min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;\">\n\n    <div style=\"width:100%;max-width:480px;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 4px 15px rgba(0,0,0,0.08);\">\n\n      <!-- Header -->\n      <div style=\"background:#252525;padding:24px 30px;\">\n        <h1 style=\"margin:0;color:#fff;font-size:24px;\">\n          Material<span style=\"color:#f28c28;\">Flow</span>\n        </h1>\n        <p style=\"margin:6px 0 0;color:#ccc;font-size:13px;\">\n          Inventory & Procurement Management\n        </p>\n      </div>\n\n      <!-- Content -->\n      <div style=\"padding:35px 30px;text-align:center;\">\n\n        <div style=\"width:58px;height:58px;margin:0 auto 20px;border-radius:50%;background:#fff0f0;color:#d73a49;font-size:32px;line-height:58px;font-weight:bold;\">\n          !\n        </div>\n\n        <h2 style=\"margin:0 0 12px;color:#252525;font-size:21px;\">\n          Request Could Not Be Completed\n        </h2>\n\n        <p style=\"margin:0 0 22px;color:#666;font-size:14px;line-height:1.6;\">\n          {{ $json.message || 'An unexpected error occurred while processing your request.' }}\n        </p>\n\n        {{ $json.error ? `\n        <div style=\"padding:14px;background:#fff8ef;border-left:3px solid #f28c28;border-radius:4px;text-align:left;margin-bottom:20px;\">\n          <p style=\"margin:0 0 6px;font-size:12px;font-weight:bold;color:#252525;\">Additional Information</p>\n          <p style=\"margin:0;font-size:13px;line-height:1.5;color:#777;word-break:break-word;\">\n            ${$json.error}\n          </p>\n        </div>\n        ` : '' }}\n\n        <p style=\"margin:0;color:#999;font-size:12px;line-height:1.5;\">\n          If you believe this is an error, please contact your system administrator.\n        </p>\n\n      </div>\n\n      <!-- Footer -->\n      <div style=\"padding:18px;background:#252525;text-align:center;\">\n        <p style=\"margin:0;color:#aaa;font-size:12px;\">\n          MaterialFlow &mdash; Inventory & Procurement Management\n        </p>\n      </div>\n\n    </div>\n  </div>\n\n</body>\n</html>"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        1488,
+        1616
+      ],
+      "id": "337ca2fb-a9d6-4077-83d3-de5c34cd8c79",
+      "name": "Error Page"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": " text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1712,
+        1616
+      ],
+      "id": "1456eeba-be60-41b5-88e6-ed2151c4d930",
+      "name": "Respond Error"
+    },
+    {
+      "parameters": {
+        "html": "\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>MaterialFlow - Request Successful</title>\n</head>\n\n<body style=\"margin:0;padding:0;background:#f4f4f4;font-family:Arial,Helvetica,sans-serif;color:#333;\">\n\n  <div style=\"min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;\">\n\n    <div style=\"width:100%;max-width:480px;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 4px 15px rgba(0,0,0,0.08);\">\n\n      <!-- Header -->\n      <div style=\"background:#252525;padding:24px 30px;\">\n        <h1 style=\"margin:0;color:#fff;font-size:24px;\">\n          Material<span style=\"color:#f28c28;\">Flow</span>\n        </h1>\n        <p style=\"margin:6px 0 0;color:#ccc;font-size:13px;\">\n          Inventory & Procurement Management\n        </p>\n      </div>\n\n      <!-- Content -->\n      <div style=\"padding:35px 30px;text-align:center;\">\n\n        <div style=\"width:58px;height:58px;margin:0 auto 20px;border-radius:50%;background:#e8f5e9;color:#238636;font-size:32px;line-height:58px;font-weight:bold;\">\n          &#10003;\n        </div>\n\n        <h2 style=\"margin:0 0 12px;color:#252525;font-size:21px;\">\n          Decision Successfully Recorded\n        </h2>\n\n        <p style=\"margin:0 0 22px;color:#666;font-size:14px;line-height:1.6;\">\n          {{ $json.message || 'Your decision has been successfully recorded.' }}\n        </p>\n\n        {{ $json.transaction_number ? `\n        <div style=\"padding:15px;background:#f8f8f8;border-radius:5px;margin-bottom:20px;\">\n          <p style=\"margin:0 0 6px;font-size:12px;color:#888;\">Transaction Number</p>\n          <p style=\"margin:0;font-size:16px;font-weight:bold;color:#252525;\">\n            ${$json.transaction_number}\n          </p>\n        </div>\n        ` : '' }}\n\n        <p style=\"margin:0;color:#999;font-size:12px;line-height:1.5;\">\n          You may now close this page. No further action is required.\n        </p>\n\n      </div>\n\n      <!-- Footer -->\n      <div style=\"padding:18px;background:#252525;text-align:center;\">\n        <p style=\"margin:0;color:#aaa;font-size:12px;\">\n          MaterialFlow &mdash; Inventory & Procurement Management\n        </p>\n      </div>\n\n    </div>\n\n  </div>\n\n</body>\n</html>"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        2384,
+        1248
+      ],
+      "id": "c762472a-53d0-4544-96e8-488c620ca5d1",
+      "name": "HTML"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": " text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2608,
+        1248
+      ],
+      "id": "d3f8736a-576c-41dc-a42e-fd7dc1031c6e",
+      "name": "Respond Success"
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": {
+          "__rl": true,
+          "value": "n8n_project_material_flow",
+          "mode": "list",
+          "cachedResultName": "n8n_project_material_flow"
+        },
+        "table": {
+          "__rl": true,
+          "value": "employees",
+          "mode": "list",
+          "cachedResultName": "employees"
+        },
+        "limit": 1,
+        "where": {
+          "values": [
+            {
+              "column": "department",
+              "value": "warehouse"
+            },
+            {
+              "column": "role",
+              "value": "manager"
+            },
+            {
+              "column": "is_active",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        2608,
+        352
+      ],
+      "id": "9ed04dec-c123-44a7-9017-766d0f35ce8e",
+      "name": "Get Warehouse Manager",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const action = $('Valid Approval?').first().json.action;\nconst transactionNumber = $('Valid Approval?').first().json.transaction_number;\n\nconst message = action === 'approve'\n  ? 'The transaction has been approved successfully.'\n  : 'The transaction has been rejected successfully.';\n\nreturn [{\n  json: {\n    success: true,\n    message,\n    transaction_number: transactionNumber\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        1248
+      ],
+      "id": "addbb9fa-1818-4020-bdcd-f023ed9da353",
+      "name": "Prepare Fields for UI"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "22f1b185-e472-4a74-84ba-02ac7f9fa178"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "approved"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "e2363207-2578-4c3d-b71a-b4b75a073c3d",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        592,
+        1136
+      ],
+      "id": "bc70fff8-087c-4bda-8a5e-0b8f4ccedd5a",
+      "name": "Issuance Action"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.transaction_type }}",
+                    "rightValue": "issuance",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "22f1b185-e472-4a74-84ba-02ac7f9fa178"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "issuance"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "e2363207-2578-4c3d-b71a-b4b75a073c3d",
+                    "leftValue": "={{ $json.transaction_type }}",
+                    "rightValue": "receiving",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "receiving"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        368,
+        1296
+      ],
+      "id": "356a5f9a-c3ef-48fe-aef4-a27ad6e4ad3a",
+      "name": "Issuance or Receiving"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "22f1b185-e472-4a74-84ba-02ac7f9fa178"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "approved"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "e2363207-2578-4c3d-b71a-b4b75a073c3d",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        592,
+        1520
+      ],
+      "id": "aff10d29-74e6-4e5f-b5fe-572288ae717e",
+      "name": "Receiving Action"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "2488ca99-9634-4a1f-83e0-d5da9c9dbfb0",
+              "leftValue": "={{ $json.result }}",
+              "rightValue": "SUCCESS",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1040,
+        1328
+      ],
+      "id": "7e12874b-f2bd-4bd6-a649-73dacbc0c566",
+      "name": "Success?"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "BEGIN;\n\nUPDATE n8n_project_material_flow.transactions\nSET status = 'rejected',\n  reviewed_by = {{ $json.recipient_user_id }},\n  reviewed_at = NOW()\nWHERE id = {{ $json.transaction_id }}\n  AND status = 'pending';\n\nUPDATE n8n_project_material_flow.approval_tokens\nSET used_at = NOW()\nWHERE transaction_id = {{ $json.transaction_id }}\nAND expires_at > NOW()\nAND used_at IS NULL;\n\nCOMMIT;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1040,
+        1584
+      ],
+      "id": "757b1354-dad1-477d-893c-093a0ab183e2",
+      "name": "Reject Receiving",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nSET search_path TO n8n_project_material_flow;\n\nWITH\n-- Get and lock the pending transaction and valid rejection token\nvalid_request AS MATERIALIZED (\n    SELECT\n        t.id AS transaction_id,\n        at.id AS approval_token_id,\n        at.recipient_user_id\n    FROM transactions t\n    JOIN approval_tokens at\n        ON at.transaction_id = t.id\n    WHERE t.id = $1::BIGINT\n      AND at.id = $3::BIGINT\n      AND at.action = 'reject'\n      AND at.expires_at > NOW()\n      AND at.used_at IS NULL\n      AND t.status = 'pending'\n      AND t.transaction_type = 'issuance'\n    FOR UPDATE OF t, at\n),\n\n-- Retrieve and aggregate transaction item quantities\nrequested AS MATERIALIZED (\n    SELECT\n        ti.material_id,\n        SUM(ti.quantity) AS restore_qty\n    FROM transaction_items ti\n    JOIN valid_request vr\n        ON vr.transaction_id = ti.transaction_id\n    GROUP BY ti.material_id\n),\n\n-- Lock affected materials\nlocked AS MATERIALIZED (\n    SELECT\n        m.id,\n        r.restore_qty\n    FROM requested r\n    JOIN materials m\n        ON m.id = r.material_id\n    ORDER BY m.id\n    FOR UPDATE OF m\n),\n\n-- Validate materials\nvalidation AS (\n    SELECT\n        (SELECT COUNT(*) FROM requested) AS requested_count,\n        (SELECT COUNT(*) FROM locked) AS locked_count\n),\n\n-- Restore previously deducted stock\nrestored_materials AS (\n    UPDATE materials m\n    SET\n        current_stock = m.current_stock + l.restore_qty,\n        updated_at = NOW()\n    FROM locked l\n    CROSS JOIN validation v\n    WHERE m.id = l.id\n      AND v.requested_count > 0\n      AND v.requested_count = v.locked_count\n    RETURNING m.id\n),\n\n-- Reject transaction after successful stock restoration\nrejected_transaction AS (\n    UPDATE transactions t\n    SET\n        status = 'rejected',\n        reviewed_by = $2::INTEGER,\n        reviewed_at = NOW()\n    FROM valid_request vr\n    CROSS JOIN validation v\n    WHERE t.id = vr.transaction_id\n      AND v.requested_count > 0\n      AND v.requested_count = v.locked_count\n      AND (\n          SELECT COUNT(*) FROM restored_materials\n      ) = v.requested_count\n    RETURNING t.id, t.transaction_number, t.status\n),\n\n-- Consume rejection token only after successful rejection\nconsumed_token AS (\n    UPDATE approval_tokens at\n    SET used_at = NOW()\n    FROM valid_request vr\n    JOIN rejected_transaction rt\n        ON rt.id = vr.transaction_id\n    RETURNING at.id\n)\n\n-- Return execution result\nSELECT\n    CASE\n        WHEN NOT EXISTS (\n            SELECT 1 FROM valid_request\n        )\n            THEN 'INVALID_TOKEN_OR_TRANSACTION'\n\n        WHEN v.requested_count = 0\n            THEN 'NO_ITEMS'\n\n        WHEN v.requested_count <> v.locked_count\n            THEN 'MATERIAL_NOT_FOUND'\n\n        WHEN rt.id IS NOT NULL\n         AND EXISTS (SELECT 1 FROM consumed_token)\n            THEN 'SUCCESS'\n\n        ELSE 'FAILED'\n    END AS result,\n\n    rt.id AS transaction_id,\n    rt.transaction_number,\n    rt.status AS transaction_status,\n\n    (SELECT COUNT(*) FROM restored_materials)\n        AS restored_material_count,\n\n    (SELECT COUNT(*) FROM consumed_token)\n        AS consumed_token_count\n\nFROM validation v\nLEFT JOIN rejected_transaction rt ON TRUE;\n",
+        "options": {
+          "queryReplacement": "={{ [\n$json.transaction_id,\n$json.recipient_user_id,\n$json.approval_token_id\n]}}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        816,
+        1232
+      ],
+      "id": "0a7b3ce0-0d7c-424d-a3b7-f8f7e3a1bd75",
+      "name": "Reject Issuance",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "BEGIN;\n\nUPDATE n8n_project_material_flow.transactions\nSET status = 'approved',\n  reviewed_by = {{ $json.recipient_user_id }},\n  reviewed_at = NOW()\nWHERE id = {{ $json.transaction_id }}\n  AND status = 'pending';\n\nUPDATE n8n_project_material_flow.approval_tokens\nSET used_at = NOW()\nWHERE transaction_id = {{ $json.transaction_id }}\nAND expires_at > NOW()\nAND used_at IS NULL;\n\nCOMMIT;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1040,
+        1056
+      ],
+      "id": "70bb8ad1-c467-4dbf-8027-f440fc345d43",
+      "name": "Approve Issuance",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SET search_path TO n8n_project_material_flow;\n\nWITH\n-- Get and lock the pending transaction and valid approval token\nvalid_request AS MATERIALIZED (\n    SELECT\n        t.id AS transaction_id,\n        at.id AS approval_token_id,\n        at.recipient_user_id\n    FROM transactions t\n    JOIN approval_tokens at\n        ON at.transaction_id = t.id\n    WHERE t.id = $1::BIGINT\n      AND at.id = $3::BIGINT\n      AND at.action = 'approve'\n      AND at.expires_at > NOW()\n      AND at.used_at IS NULL\n      AND t.status = 'pending'\n      AND t.transaction_type = 'receiving'\n    FOR UPDATE OF t, at\n),\n\n-- Retrieve and aggregate transaction item quantities\nrequested AS MATERIALIZED (\n    SELECT\n        ti.material_id,\n        SUM(ti.quantity) AS receive_qty\n    FROM transaction_items ti\n    JOIN valid_request vr\n        ON vr.transaction_id = ti.transaction_id\n    GROUP BY ti.material_id\n),\n\n-- Validate materials\nvalidation AS (\n    SELECT\n        (SELECT COUNT(*) FROM requested) AS requested_count,\n\n        (\n            SELECT COUNT(*)\n            FROM requested r\n            JOIN materials m\n                ON m.id = r.material_id\n        ) AS existing_count\n),\n\n-- Add received stock\nreceived_materials AS (\n    UPDATE materials m\n    SET\n        current_stock = m.current_stock + r.receive_qty,\n        updated_at = NOW()\n    FROM requested r\n    CROSS JOIN validation v\n    WHERE m.id = r.material_id\n      AND v.requested_count > 0\n      AND v.requested_count = v.existing_count\n    RETURNING m.id\n),\n\n-- Approve transaction after successful stock update\napproved_transaction AS (\n    UPDATE transactions t\n    SET\n        status = 'approved',\n        reviewed_by = $2::INTEGER,\n        reviewed_at = NOW()\n    FROM valid_request vr\n    CROSS JOIN validation v\n    WHERE t.id = vr.transaction_id\n      AND v.requested_count > 0\n      AND v.requested_count = v.existing_count\n      AND (\n          SELECT COUNT(*) FROM received_materials\n      ) = v.requested_count\n    RETURNING t.id, t.transaction_number, t.status\n),\n\n-- Consume approval token only after successful approval\nconsumed_token AS (\n    UPDATE approval_tokens at\n    SET used_at = NOW()\n    FROM valid_request vr\n    JOIN approved_transaction apt\n        ON apt.id = vr.transaction_id\n    RETURNING at.id\n)\n\n-- Return execution result\nSELECT\n    CASE\n        WHEN NOT EXISTS (\n            SELECT 1 FROM valid_request\n        )\n            THEN 'INVALID_TOKEN_OR_TRANSACTION'\n\n        WHEN v.requested_count = 0\n            THEN 'NO_ITEMS'\n\n        WHEN v.requested_count <> v.existing_count\n            THEN 'MATERIAL_NOT_FOUND'\n\n        WHEN apt.id IS NOT NULL\n         AND EXISTS (SELECT 1 FROM consumed_token)\n            THEN 'SUCCESS'\n\n        ELSE 'FAILED'\n    END AS result,\n\n    apt.id AS transaction_id,\n    apt.transaction_number,\n    apt.status AS transaction_status,\n\n    (SELECT COUNT(*) FROM received_materials)\n        AS received_material_count,\n\n    (SELECT COUNT(*) FROM consumed_token)\n        AS consumed_token_count\n\nFROM validation v\nLEFT JOIN approved_transaction apt ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [\n$json.transaction_id,\n$json.recipient_user_id,\n$json.approval_token_id\n]}}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        816,
+        1424
+      ],
+      "id": "f787b82e-daf0-451f-8c5f-95dba5f5e9c2",
+      "name": "Approve Receiving",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"transaction_number\": \"{{ $('Prepare Fields').item.json.transaction_number }}\",\n  \"status\": \"pending\"\n} ",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        4400,
+        352
+      ],
+      "id": "3326f4f0-d5c5-45ec-9317-1bfd4b7f2fd0",
+      "name": "Return Transaction"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": " text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        144,
+        -608
+      ],
+      "id": "85204399-2ca0-437b-9189-8ff64b3b1e3c",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "html": "\n<script>\n\n// ==========================================\n// MATERIALFLOW\n// ==========================================\n\n// Materials loaded from PostgreSQL through n8n\nlet catalog = [];\nlet catalogLoaded = false;\n\nlet items = [];\nlet files = [];\nlet transactionType = \"receiving\";\n\nconst $ = id => document.getElementById(id);\n\nconst successModal = $(\"successModal\");\n\n// ==========================================\n// SUCCESS MODAL\n// ==========================================\n\n$(\"successOk\").addEventListener(\"click\", () => {\n  successModal.classList.add(\"hidden\");\n\n  $(\"transactionForm\").reset();\n\n  items = [];\n  files = [];\n\n  renderItems();\n  renderFiles();\n\n  $(\"customPanel\").classList.remove(\"show\");\n  $(\"searchResults\").classList.remove(\"show\");\n\n  $(\"materialSearch\").value = \"\";\n});\n\n// ==========================================\n// LOAD MATERIAL CATALOG\n// ==========================================\n\nasync function loadCatalog() {\n  const results = $(\"searchResults\");\n\n  try {\n    results.innerHTML = `\n      <div class=\"result\">Loading materials...</div>\n    `;\n\n    const response = await fetch(\n      \"/webhook/material-flow/api/materials\"\n    );\n\n    if (!response.ok) {\n      throw new Error(`HTTP error: ${response.status}`);\n    }\n\n    // Read API response\n    const data = await response.json();\n\n    // Handle n8n array-wrapped response\n    const result = Array.isArray(data) ? data[0] : data;\n\n    if (!result?.success || !Array.isArray(result.materials)) {\n      throw new Error(\n        result?.message || \"Invalid material catalog response.\"\n      );\n    }\n\n    // Map materials\n    catalog = result.materials.map(material => ({\n      id: material.id,\n      material_code: material.material_code,\n      name: material.name,\n      unit: material.unit\n    }));\n\n    catalogLoaded = true;\n\n    results.innerHTML = \"\";\n\n    console.log(\"Material catalog loaded:\", catalog);\n\n  } catch (error) {\n    console.error(\"Failed to load material catalog:\", error);\n\n    catalogLoaded = false;\n\n    results.innerHTML = `\n      <div class=\"result\">\n        Unable to load materials. Please refresh the page.\n      </div>\n    `;\n  }\n}\n\n// ==========================================\n// INITIALIZATION\n// ==========================================\n\n// Set default date\n$(\"transactionDate\").value =\n  new Date().toISOString().split(\"T\")[0];\n\n// ==========================================\n// TRANSACTION TYPE SELECTOR\n// ==========================================\n\ndocument.querySelectorAll(\"[data-type]\").forEach(button => {\n  button.addEventListener(\"click\", () => {\n    transactionType = button.dataset.type;\n\n    document.querySelectorAll(\"[data-type]\").forEach(btn =>\n      btn.classList.toggle(\"active\", btn === button)\n    );\n\n    document.querySelectorAll(\".receiving-field\").forEach(field =>\n      field.classList.toggle(\n        \"hidden\",\n        transactionType !== \"receiving\"\n      )\n    );\n\n    document.querySelectorAll(\".issuance-field\").forEach(field =>\n      field.classList.toggle(\n        \"hidden\",\n        transactionType !== \"issuance\"\n      )\n    );\n\n    // Hide unlisted material option during issuance\n    $(\"toggleCustom\").classList.toggle(\n      \"hidden\",\n      transactionType === \"issuance\"\n    );\n\n    $(\"customPanel\").classList.remove(\"show\");\n\n    $(\"supplier\").required = transactionType === \"receiving\";\n    $(\"department\").required = transactionType === \"issuance\";\n    $(\"requester\").required = transactionType === \"issuance\";\n\n    document.querySelector(\".submit\").textContent =\n      transactionType === \"receiving\"\n        ? \"Submit for Approval\"\n        : \"Submit Material Request\";\n  });\n});\n\n// ==========================================\n// HTML ESCAPING\n// ==========================================\n\nfunction escapeHTML(value) {\n  return String(value ?? \"\").replace(/[&<>\"']/g, char => ({\n    \"&\": \"&amp;\",\n    \"<\": \"&lt;\",\n    \">\": \"&gt;\",\n    '\"': \"&quot;\",\n    \"'\": \"&#039;\"\n  })[char]);\n}\n\n// ==========================================\n// RENDER SELECTED MATERIALS\n// ==========================================\n\nfunction renderItems() {\n  const container = $(\"materialList\");\n\n  container.innerHTML = \"\";\n\n  if (items.length === 0) {\n    container.innerHTML = `\n      <div class=\"empty\">\n        No materials added yet.\n        <br><br>\n        Search the catalog below to add materials.\n      </div>\n    `;\n\n    return;\n  }\n\n  items.forEach((item, index) => {\n    const div = document.createElement(\"div\");\n\n    div.className = \"material-item\";\n\n    div.innerHTML = `\n      <div class=\"material-heading\">\n        <div>\n          <div class=\"material-name\">\n            ${escapeHTML(item.name)}\n          </div>\n\n          <div class=\"material-meta\">\n            ${item.custom\n              ? \"Unlisted material\"\n              : \"SKU: \" + escapeHTML(item.material_code)}\n            · ${escapeHTML(item.unit)}\n          </div>\n        </div>\n\n        <span class=\"tag\">\n          ${item.custom ? \"Unlisted\" : \"Catalog\"}\n        </span>\n      </div>\n\n      <div class=\"item-controls\">\n        <div>\n          <label>Quantity</label>\n          <input\n            type=\"number\"\n            min=\"0.01\"\n            step=\"any\"\n            value=\"${item.quantity}\"\n            data-quantity=\"${index}\"\n          >\n        </div>\n\n        <div>\n          <label>Unit</label>\n          <input\n            value=\"${escapeHTML(item.unit)}\"\n            disabled\n          >\n        </div>\n\n        <button\n          type=\"button\"\n          class=\"remove\"\n          data-remove=\"${index}\"\n        >×</button>\n      </div>\n    `;\n\n    container.appendChild(div);\n  });\n\n  // Quantity changes\n  document.querySelectorAll(\"[data-quantity]\").forEach(input => {\n    input.addEventListener(\"change\", () => {\n      const index = Number(input.dataset.quantity);\n      const quantity = Number(input.value);\n\n      if (!Number.isFinite(quantity) || quantity <= 0) {\n        input.value = items[index].quantity;\n        return;\n      }\n\n      items[index].quantity = quantity;\n    });\n  });\n\n  // Remove material\n  document.querySelectorAll(\"[data-remove]\").forEach(button => {\n    button.addEventListener(\"click\", () => {\n      items.splice(Number(button.dataset.remove), 1);\n      renderItems();\n    });\n  });\n}\n\n// ==========================================\n// MATERIAL SEARCH\n// ==========================================\n\n$(\"materialSearch\").addEventListener(\"input\", event => {\n  const query = event.target.value.toLowerCase().trim();\n  const results = $(\"searchResults\");\n\n  results.innerHTML = \"\";\n\n  if (!query) {\n    results.classList.remove(\"show\");\n    return;\n  }\n\n  if (!catalogLoaded) {\n    results.innerHTML = `\n      <div class=\"result\">\n        Materials are still loading...\n      </div>\n    `;\n\n    results.classList.add(\"show\");\n    return;\n  }\n\n  const matches = catalog.filter(item =>\n    item.name.toLowerCase().includes(query) ||\n    item.material_code.toLowerCase().includes(query)\n  );\n\n  if (!matches.length) {\n    results.innerHTML = `\n      <div class=\"result\">\n        No matching materials found.\n      </div>\n    `;\n  }\n\n  matches.forEach(item => {\n    const div = document.createElement(\"div\");\n\n    div.className = \"result\";\n\n    div.innerHTML = `\n      <strong>${escapeHTML(item.name)}</strong>\n      <small>\n        ${escapeHTML(item.material_code)} · ${escapeHTML(item.unit)}\n      </small>\n    `;\n\n    div.addEventListener(\"click\", () => addCatalogItem(item));\n\n    results.appendChild(div);\n  });\n\n  results.classList.add(\"show\");\n});\n\n// ==========================================\n// ADD CATALOG MATERIAL\n// ==========================================\n\nfunction addCatalogItem(material) {\n  const existing = items.find(item =>\n    !item.custom && item.id === material.id\n  );\n\n  if (existing) {\n    existing.quantity++;\n  } else {\n    items.push({\n      id: material.id,\n      material_code: material.material_code,\n      name: material.name,\n      unit: material.unit,\n      quantity: 1,\n      custom: false\n    });\n  }\n\n  $(\"materialSearch\").value = \"\";\n  $(\"searchResults\").classList.remove(\"show\");\n\n  renderItems();\n}\n\n// ==========================================\n// CUSTOM / UNLISTED MATERIAL\n// ==========================================\n\n$(\"toggleCustom\").addEventListener(\"click\", () => {\n  $(\"customPanel\").classList.toggle(\"show\");\n});\n\n$(\"cancelCustom\").addEventListener(\"click\", () => {\n  $(\"customPanel\").classList.remove(\"show\");\n\n  $(\"customDescription\").value = \"\";\n  $(\"customQuantity\").value = \"\";\n  $(\"customUnit\").value = \"\";\n});\n\n$(\"addCustom\").addEventListener(\"click\", () => {\n  const name = $(\"customDescription\").value.trim();\n  const quantity = Number($(\"customQuantity\").value);\n  const unit = $(\"customUnit\").value.trim();\n\n  if (\n    !name ||\n    !unit ||\n    !Number.isFinite(quantity) ||\n    quantity <= 0\n  ) {\n    alert(\"Please enter a description, valid quantity, and unit.\");\n    return;\n  }\n\n  items.push({\n    id: null,\n    material_code: null,\n    name,\n    quantity,\n    unit,\n    custom: true\n  });\n\n  $(\"cancelCustom\").click();\n\n  renderItems();\n});\n\n// ==========================================\n// FILE ATTACHMENTS\n// ==========================================\n\nconst MAX_FILES = 5;\nconst MAX_FILE_SIZE = 5 * 1024 * 1024;\nconst MAX_TOTAL_SIZE = 10 * 1024 * 1024;\n\n$(\"attachments\").addEventListener(\"change\", event => {\n  const incoming = Array.from(event.target.files || []);\n\n  for (const file of incoming) {\n\n    if (\n      !file.type.startsWith(\"image/\") &&\n      file.type !== \"application/pdf\"\n    ) {\n      alert(`${file.name}: Unsupported file type.`);\n      continue;\n    }\n\n    if (file.size > MAX_FILE_SIZE) {\n      alert(`${file.name}: Maximum file size is 5 MB.`);\n      continue;\n    }\n\n    if (files.length >= MAX_FILES) {\n      alert(\"Maximum of 5 attachments allowed.\");\n      break;\n    }\n\n    const totalSize = files.reduce(\n      (total, f) => total + f.size, 0\n    );\n\n    if (totalSize + file.size > MAX_TOTAL_SIZE) {\n      alert(\"Combined attachment size cannot exceed 10 MB.\");\n      break;\n    }\n\n    files.push(file);\n  }\n\n  renderFiles();\n\n  event.target.value = \"\";\n});\n  \nfunction renderFiles() {\n  $(\"fileList\").innerHTML = \"\";\n\n  files.forEach((file, index) => {\n    const div = document.createElement(\"div\");\n\n    div.className = \"file\";\n\n    const name = document.createElement(\"span\");\n    name.textContent = file.name;\n\n    const remove = document.createElement(\"button\");\n\n    remove.type = \"button\";\n    remove.textContent = \" ×\";\n\n    remove.addEventListener(\"click\", () => {\n      files.splice(index, 1);\n      renderFiles();\n    });\n\n    div.append(name, remove);\n\n    $(\"fileList\").appendChild(div);\n  });\n}\n\n// ==========================================\n// TRANSACTION SUBMISSION\n// ==========================================\n\n\n$(\"transactionForm\").addEventListener(\"submit\", async event => {\n  event.preventDefault();\n\n  if (!items.length) {\n    alert(\"Please add at least one material.\");\n    return;\n  }\n\n  // Build API payload using snake_case\n  const payload = {\n    transaction_type: transactionType,\n\n    employee_id: Number($(\"employeeNumber\").value),\n    employee_pin: $(\"employeePin\").value,\n\n    department: transactionType === \"issuance\"\n      ? $(\"department\").value.toLowerCase()\n      : \"warehouse\",\n\n    supplier: transactionType === \"receiving\"\n      ? $(\"supplier\").value\n      : null,\n\n    requester: transactionType === \"issuance\"\n      ? $(\"requester\").value\n      : null,\n\n    purchase_order: transactionType === \"receiving\"\n      ? $(\"poNumber\").value\n      : null,\n\n    work_order: transactionType === \"issuance\"\n      ? $(\"workOrder\").value\n      : null,\n\n    date: $(\"transactionDate\").value,\n\n    notes: $(\"notes\").value,\n\n    items: items.map(item => ({\n      id: item.id,\n      material_code: item.material_code,\n      name: item.name,\n      unit: item.unit,\n      quantity: item.quantity\n    }))\n  };\n\n  const webhookUrl = \"/webhook/material-flow/api/transactions\";\n\n  const submitButton = document.querySelector(\".submit\");\n\n  submitButton.disabled = true;\n\n  const originalText = submitButton.textContent;\n  submitButton.textContent = \"Submitting...\";\n\n  try {\n    const formData = new FormData();\n\n    // Append all existing payload fields\n    Object.entries(payload).forEach(([key, value]) => {\n      formData.append(\n        key,\n        key === \"items\" ? JSON.stringify(value) : value ?? \"\"\n      );\n    });\n\n    // Append attachments\n    files.forEach(file => {\n      formData.append(\"attachments\", file, file.name);\n    });\n\n    const response = await fetch(webhookUrl, {\n      method: \"POST\",\n      body: formData\n    });\n\n    const result = await response.json();\n\n    if (!response.ok || !result.success) {\n      const errorMessage = [\n        result.message,\n        ...(Array.isArray(result.errors) ? result.errors : [])\n      ].filter(Boolean).join(\"\\n\");\n\n      throw new Error(errorMessage || `Submission failed (HTTP ${response.status}).`);\n    }\n\n    $(\"successTransactionNumber\").textContent =\n      result.transaction_number || \"N/A\";\n\n    successModal.classList.remove(\"hidden\");\n\n  } catch (error) {\n    console.error(\"Submission failed:\", error);\n    alert(error.message);\n\n  } finally {\n    submitButton.disabled = false;\n    submitButton.textContent = originalText;\n  }\n});\n\n// ==========================================\n// INITIAL DISPLAY\n// ==========================================\n\nrenderItems();\nloadCatalog();\n\n</script>\n"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        -528,
+        -608
+      ],
+      "id": "0a8734f5-021b-4b81-84d1-2fbda0801a75",
+      "name": "Script"
+    },
+    {
+      "parameters": {
+        "html": "<style>\n:root {\n  --primary: #e87524;\n  --primary-dark: #c85d13;\n  --text: #242a32;\n  --muted: #737d89;\n  --border: #e1e5ea;\n  --bg: #f5f6f8;\n  --white: #fff;\n}\n\n* { box-sizing: border-box; }\n\nbody {\n  margin: 0;\n  font-family: Arial, sans-serif;\n  background: var(--bg);\n  color: var(--text);\n}\n\nheader {\n  background: white;\n  border-bottom: 1px solid var(--border);\n  padding: 16px 24px;\n}\n\n.header-inner {\n  max-width: 950px;\n  margin: auto;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n}\n\n.brand {\n  font-size: 19px;\n  font-weight: bold;\n}\n\n.brand span { color: var(--primary); }\n\nmain {\n  max-width: 950px;\n  margin: 35px auto;\n  padding: 0 16px;\n}\n\nh1 {\n  font-size: 28px;\n  margin-bottom: 7px;\n}\n\n.subtitle {\n  color: var(--muted);\n  font-size: 14px;\n  margin-bottom: 24px;\n}\n\n.card {\n  background: white;\n  border: 1px solid var(--border);\n  border-radius: 12px;\n  margin-bottom: 18px;\n  overflow: visible;\n}\n\n.section {\n  padding: 23px;\n  border-bottom: 1px solid var(--border);\n}\n\n.section:last-child { border-bottom: none; }\n\n.section-title {\n  font-size: 16px;\n  font-weight: bold;\n  margin-bottom: 5px;\n}\n\n.section-description {\n  color: var(--muted);\n  font-size: 12px;\n  margin-bottom: 20px;\n}\n\n.type-switch {\n  display: flex;\n  gap: 5px;\n  background: #f0f1f3;\n  padding: 4px;\n  border-radius: 8px;\n  margin-bottom: 22px;\n}\n\n.type-switch button {\n  flex: 1;\n  border: 0;\n  padding: 11px;\n  border-radius: 6px;\n  background: transparent;\n  cursor: pointer;\n  color: var(--muted);\n  font-weight: bold;\n}\n\n.type-switch button.active {\n  background: white;\n  color: var(--primary-dark);\n  box-shadow: 0 1px 4px #0001;\n}\n\n.grid {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 17px;\n}\n\n.field { min-width: 0; }\n.full { grid-column: 1 / -1; }\n\nlabel {\n  display: block;\n  font-size: 12px;\n  font-weight: bold;\n  margin-bottom: 7px;\n}\n\n.required { color: #d33; }\n\ninput, textarea, select {\n  width: 100%;\n  padding: 11px;\n  border: 1px solid var(--border);\n  border-radius: 7px;\n  font-size: 13px;\n  outline: none;\n}\n\ninput:focus, textarea:focus {\n  border-color: var(--primary);\n}\n\ntextarea {\n  resize: vertical;\n  min-height: 95px;\n}\n\n.hidden { display: none !important; }\n\n/* Material list */\n\n.material-list {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n\n.material-item {\n  border: 1px solid var(--border);\n  padding: 15px;\n  border-radius: 9px;\n}\n\n.material-heading {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  margin-bottom: 12px;\n  gap: 10px;\n}\n\n.material-name { font-weight: bold; font-size: 14px; }\n\n.material-meta {\n  font-size: 11px;\n  color: var(--muted);\n  margin-top: 4px;\n}\n\n.tag {\n  font-size: 10px;\n  color: #a65b21;\n  background: #fff1e5;\n  padding: 4px 7px;\n  border-radius: 5px;\n}\n\n.item-controls {\n  display: grid;\n  grid-template-columns: 1fr 130px 35px;\n  gap: 10px;\n  align-items: end;\n}\n\n.item-controls label {\n  color: var(--muted);\n  font-size: 11px;\n}\n\n.item-controls input {\n  padding: 9px;\n}\n\n.remove {\n  height: 36px;\n  border: 1px solid var(--border);\n  background: white;\n  border-radius: 7px;\n  cursor: pointer;\n  color: #c33;\n  font-size: 17px;\n}\n\n.empty {\n  padding: 28px;\n  text-align: center;\n  border: 1px dashed #cbd1d8;\n  border-radius: 9px;\n  color: var(--muted);\n  font-size: 13px;\n}\n\n.add-box {\n  background: #fafbfc;\n  border: 1px solid var(--border);\n  border-radius: 9px;\n  padding: 15px;\n  margin-top: 15px;\n}\n\n.search-container { position: relative; }\n\n.search-container input { background: white; }\n\n.results {\n  position: absolute;\n  z-index: 10;\n  background: white;\n  border: 1px solid var(--border);\n  border-radius: 8px;\n  width: 100%;\n  top: 100%;\n  margin-top: 4px;\n  box-shadow: 0 5px 15px #0001;\n  max-height: 200px;\n  overflow-y: auto;\n  display: none;\n}\n\n.results.show { display: block; }\n\n.result {\n  padding: 12px;\n  cursor: pointer;\n  border-bottom: 1px solid #eee;\n  font-size: 13px;\n}\n\n.result:hover { background: #fff5ed; }\n\n.result small {\n  display: block;\n  color: var(--muted);\n  margin-top: 4px;\n}\n\n.actions {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  margin-top: 13px;\n  gap: 10px;\n}\n\n.text-button {\n  border: 0;\n  background: transparent;\n  color: var(--primary-dark);\n  font-weight: bold;\n  font-size: 12px;\n  cursor: pointer;\n  padding: 5px 0;\n}\n\n.custom-panel {\n  display: none;\n  background: #fffaf6;\n  border: 1px solid #f0d7c5;\n  border-radius: 8px;\n  padding: 14px;\n  margin-top: 14px;\n}\n\n.custom-panel.show { display: block; }\n\n.custom-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  margin-top: 12px;\n}\n\n.secondary {\n  border: 1px solid var(--border);\n  background: white;\n  padding: 9px 13px;\n  border-radius: 7px;\n  cursor: pointer;\n}\n\n.primary {\n  background: var(--primary);\n  border: none;\n  color: white;\n  padding: 10px 16px;\n  border-radius: 7px;\n  font-weight: bold;\n  cursor: pointer;\n}\n\n.primary:hover { background: var(--primary-dark); }\n\n/* Attachments */\n\n.upload {\n  border: 1px dashed #cbd1d8;\n  border-radius: 9px;\n  text-align: center;\n  padding: 25px;\n  cursor: pointer;\n  background: #fafbfc;\n}\n\n.upload:hover { border-color: var(--primary); }\n\n.upload strong { font-size: 13px; }\n\n.upload p {\n  color: var(--muted);\n  font-size: 11px;\n  margin-bottom: 0;\n}\n\n.file-list {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 8px;\n  margin-top: 10px;\n}\n\n.file {\n  padding: 7px 10px;\n  background: #f2f3f5;\n  border-radius: 6px;\n  font-size: 11px;\n}\n\n.file button {\n  border: 0;\n  background: none;\n  cursor: pointer;\n  color: #c33;\n}\n\n.footer {\n  padding: 18px 23px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 15px;\n  background: #fcfcfd;\n}\n\n.footer small {\n  color: var(--muted);\n  line-height: 1.5;\n}\n\n.submit {\n  padding: 12px 20px;\n  border: 0;\n  border-radius: 8px;\n  background: var(--primary);\n  color: white;\n  font-weight: bold;\n  cursor: pointer;\n}\n\n@media(max-width: 600px) {\n  .grid { grid-template-columns: 1fr; }\n  .full { grid-column: auto; }\n  .section { padding: 17px; }\n  .item-controls { grid-template-columns: 1fr 90px 32px; }\n  .footer { flex-direction: column; align-items: stretch; }\n  .submit { width: 100%; }\n}\n\n.modal-overlay {\n  position: fixed;\n  inset: 0;\n  background: rgba(0, 0, 0, 0.5);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  z-index: 9999;\n}\n\n.modal-overlay.hidden {\n  display: none;\n}\n\n.modal-box {\n  background: white;\n  padding: 30px;\n  border-radius: 12px;\n  width: 90%;\n  max-width: 380px;\n  text-align: center;\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);\n}\n.transaction-number-container {\n  margin: 20px 0;\n}\n\n.transaction-number-label {\n  display: block;\n  font-size: 11px;\n  font-weight: 600;\n  color: #64748b;\n  letter-spacing: 1px;\n  margin-bottom: 6px;\n}\n\n.transaction-number {\n  background: #f3f6fa;\n  border: 1px solid #dce3ec;\n  border-radius: 8px;\n  padding: 12px;\n  color: #1e293b;\n  font-size: 16px;\n  font-weight: 700;\n  letter-spacing: 0.5px;\n  word-break: break-word;\n}\n.success-icon {\n  width: 55px;\n  height: 55px;\n  margin: 0 auto 15px;\n  border-radius: 50%;\n  background: #dcfce7;\n  color: #16a34a;\n  font-size: 32px;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.modal-box h2 {\n  margin-bottom: 10px;\n}\n\n.modal-box p {\n  color: #666;\n  margin-bottom: 20px;\n}\n\n.modal-box button {\n  width: 100%;\n  padding: 12px;\n  border: none;\n  border-radius: 8px;\n  background: #f97316;\n  color: white;\n  font-weight: 600;\n  cursor: pointer;\n}\n</style>"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        -304,
+        -608
+      ],
+      "id": "ee9fa0be-330a-456c-8bee-79fbc3ebdca5",
+      "name": "Style"
+    },
+    {
+      "parameters": {
+        "path": "/form/material-flow",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -752,
+        -608
+      ],
+      "id": "bb47ca55-4d29-4fea-9903-d71209bd8e6c",
+      "name": "Form (Get)",
+      "webhookId": "3b076a1a-67ee-410f-b6ea-df0c46e3c0c7"
+    },
+    {
+      "parameters": {
+        "html": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>MaterialFlow - Material Transaction</title>\n  {{ $('Style').item.json.html }}\n</head>\n\n<body>\n\n<header>\n  <div class=\"header-inner\">\n    <div class=\"brand\"><span>M</span> MaterialFlow</div>\n    <small>Inventory & Procurement</small>\n  </div>\n</header>\n\n<main>\n  <h1>Material Transaction</h1>\n  <p class=\"subtitle\">\n    Submit a material receiving or issuance transaction for approval.\n  </p>\n\n  <form id=\"transactionForm\">\n\n    <!-- Transaction details -->\n    <div class=\"card\">\n      <div class=\"section\">\n        <div class=\"section-title\">Transaction Details</div>\n        <p class=\"section-description\">\n          Select the transaction type and provide the required information.\n        </p>\n\n        <div class=\"type-switch\">\n          <button type=\"button\" class=\"active\" data-type=\"receiving\">\n            Material Receiving\n          </button>\n          <button type=\"button\" data-type=\"issuance\">\n            Material Issuance\n          </button>\n        </div>\n\n        <div class=\"grid\">\n\n          <div class=\"field\">\n            <label>Employee Number <span class=\"required\">*</span></label>\n            <input\n              id=\"employeeNumber\"\n              required\n              placeholder=\"e.g. 1001\"\n              autocomplete=\"username\"\n            >\n          </div>\n          \n          <div class=\"field\">\n            <label>Employee PIN <span class=\"required\">*</span></label>\n            <input\n              id=\"employeePin\"\n              type=\"password\"\n              required\n              placeholder=\"Enter your PIN\"\n              inputmode=\"numeric\"\n              autocomplete=\"off\"\n            >\n          </div>\n\n          <div class=\"field receiving-field\">\n            <label>Supplier <span class=\"required\">*</span></label>\n            <input id=\"supplier\" required placeholder=\"Supplier name\">\n          </div>\n\n          <div class=\"field receiving-field\">\n            <label>Purchase Order Number</label>\n            <input id=\"poNumber\" placeholder=\"e.g. PO-2026-001\">\n          </div>\n\n          <div class=\"field issuance-field hidden\">\n            <label>Department <span class=\"required\">*</span></label>\n            <select id=\"department\" required>\n              <option value=\"\" disabled selected>Select department</option>\n              <option value=\"warehouse\">Warehouse</option>\n              <option value=\"procurement\">Procurement</option>\n            </select>\n          </div>\n\n          <div class=\"field issuance-field hidden\">\n            <label>Requester <span class=\"required\">*</span></label>\n            <input id=\"requester\" placeholder=\"Employee name\">\n          </div>\n\n          <div class=\"field issuance-field hidden\">\n            <label>Work Order Number</label>\n            <input id=\"workOrder\" placeholder=\"e.g. WO-2026-001\">\n          </div>\n\n          <div class=\"field\">\n            <label>Transaction Date <span class=\"required\">*</span></label>\n            <input id=\"transactionDate\" type=\"date\" required>\n          </div>\n\n        </div>\n      </div>\n    </div>\n\n    <!-- Materials -->\n    <div class=\"card\">\n      <div class=\"section\">\n        <div class=\"section-title\">Materials</div>\n        <p class=\"section-description\">\n          Add multiple materials to this transaction.\n        </p>\n\n        <div class=\"material-list\" id=\"materialList\">\n          <div class=\"empty\">\n            No materials added yet.\n            <br><br>\n            Search the catalog below to add materials.\n          </div>\n        </div>\n\n        <div class=\"add-box\">\n          <label>Search Material Catalog</label>\n\n          <div class=\"search-container\">\n            <input id=\"materialSearch\"\n              placeholder=\"Search by material name or SKU...\"\n              autocomplete=\"off\">\n            <div class=\"results\" id=\"searchResults\"></div>\n          </div>\n\n          <div class=\"actions\">\n            <button type=\"button\" class=\"text-button\" id=\"toggleCustom\">\n              + Add unlisted material\n            </button>\n            <small style=\"color:#737d89\">Select an item to add it</small>\n          </div>\n\n          <!-- Unlisted material -->\n          <div class=\"custom-panel\" id=\"customPanel\">\n            <div class=\"section-title\">Unlisted Material</div>\n\n            <div class=\"grid\">\n              <div class=\"field full\">\n                <label>Description <span class=\"required\">*</span></label>\n                <input id=\"customDescription\"\n                  placeholder=\"Describe the material\">\n              </div>\n\n              <div class=\"field\">\n                <label>Quantity <span class=\"required\">*</span></label>\n                <input id=\"customQuantity\" type=\"number\" min=\"0.01\" step=\"any\">\n              </div>\n\n              <div class=\"field\">\n                <label>Unit <span class=\"required\">*</span></label>\n                <input id=\"customUnit\" placeholder=\"e.g. pcs, kg, meters\">\n              </div>\n            </div>\n\n            <div class=\"custom-actions\">\n              <button type=\"button\" class=\"secondary\" id=\"cancelCustom\">\n                Cancel\n              </button>\n              <button type=\"button\" class=\"primary\" id=\"addCustom\">\n                Add Material\n              </button>\n            </div>\n          </div>\n        </div>\n      </div>\n    </div>\n\n    <!-- Notes and attachments -->\n    <div class=\"card\">\n      <div class=\"section\">\n        <div class=\"section-title\">Notes & Attachments</div>\n        <p class=\"section-description\">\n          Include additional information or supporting documents.\n        </p>\n\n        <div class=\"field full\">\n          <label>Notes / Other Matters</label>\n          <textarea id=\"notes\"\n            placeholder=\"Enter remarks, instructions, or additional details...\"></textarea>\n        </div>\n\n        <br>\n\n        <div class=\"field full\">\n          <label>Attachments</label>\n\n          <label class=\"upload\" for=\"attachments\">\n            <strong>+ Choose images or documents</strong>\n            <p>Upload delivery receipts, material photos, or supporting documents.</p>\n            <p>Multiple files allowed · Images and PDF</p>\n          </label>\n\n          <input id=\"attachments\" type=\"file\"\n            accept=\"image/*,.pdf\" multiple hidden>\n\n          <div class=\"file-list\" id=\"fileList\"></div>\n        </div>\n      </div>\n    </div>\n\n    <div class=\"card\">\n      <div class=\"footer\">\n        <small>\n          Submissions require approval before inventory is updated.\n          <br>\n          Please verify all material quantities before submitting.\n        </small>\n\n        <button class=\"submit\" type=\"submit\">\n          Submit for Approval\n        </button>\n      </div>\n    </div>\n\n  </form>\n</main>\n\n\n<div id=\"successModal\" class=\"modal-overlay hidden\">\n  <div class=\"modal-box\">\n    <div class=\"success-icon\">✓</div>\n    <h2>Successfully Submitted!</h2>\n    <p>Your transaction has been submitted for approval.</p>\n\n    <div class=\"transaction-number-container\">\n      <span class=\"transaction-number-label\">TRANSACTION NUMBER</span>\n      <div id=\"successTransactionNumber\" class=\"transaction-number\"></div>\n    </div>\n\n    <button type=\"button\" id=\"successOk\">OK</button>\n  </div>\n</div>\n\n{{ $('Script').item.json.html }}\n\n  \n</body>\n</html>\n"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        -80,
+        -608
+      ],
+      "id": "78e85a32-722d-4907-93f5-ceda51e1a8f4",
+      "name": "HTML1"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $json.body;\n\nreturn {\n  json: {\n    body: {\n      ...body,\n      items: JSON.parse(body.items)\n    }\n  },\n  binary: $binary\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -528,
+        736
+      ],
+      "id": "305f32e8-126e-4652-80fd-3cbf76336bc8",
+      "name": "Parse Body"
+    },
+    {
+      "parameters": {
+        "jsCode": "const current = $input.item;\nconst webhook = $('Submit Form (Post)').first();\n\nconst binary = webhook.binary ?? {};\nconst hasBinary = Object.keys(binary).length > 0;\n\nreturn {\n  json: {\n    ...current.json,\n    hasBinary,\n  },\n  binary,\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3504,
+        352
+      ],
+      "id": "1161c163-8904-49c1-b1ec-51a7bd2459bf",
+      "name": "Expose Binary Files"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1264,
+        1248
+      ],
+      "id": "8e02b517-7f0d-4e25-ae26-e02970b54940",
+      "name": "Connector"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "29e71b22-ec98-4887-a668-2607e9a22c40",
+              "name": "worker_email",
+              "value": "={{ $('Valid Approval?').first().json.worker_email }}",
+              "type": "string"
+            },
+            {
+              "id": "ecae8787-7133-4182-9f8a-771b2fdf5934",
+              "name": "transaction_number",
+              "value": "={{ $('Valid Approval?').first().json.transaction_number }}",
+              "type": "string"
+            },
+            {
+              "id": "59e2bb47-d3c5-4b1f-a165-0b90c2daa295",
+              "name": "status",
+              "value": "={{ $('Validate Approval').first().json.action === 'approve' ? 'APPROVED' : 'REJECTED' }}",
+              "type": "string"
+            },
+            {
+              "id": "99fb649a-d285-4902-9178-3ef391b03cc7",
+              "name": "status_color",
+              "value": "={{ $('Validate Approval').first().json.action === 'approve' ? '#238636' : '#d73a49' }}",
+              "type": "string"
+            },
+            {
+              "id": "80d39c1e-92cc-4fa3-b693-2f5a80267755",
+              "name": "status_message",
+              "value": "={{ $('Validate Approval').first().json.action === 'approve' ? 'Your transaction has been approved. You may proceed according to your department procedures.' : 'Your transaction request has been rejected. Please contact your manager if you need clarification or wish to submit a revised request.' }}",
+              "type": "string"
+            },
+            {
+              "id": "3395c103-0182-424b-8e0d-8a308d273136",
+              "name": "materials_html",
+              "value": "={{\n  $input.all().map(item => `\n    <tr>\n      <td style=\"padding:10px;border-bottom:1px solid #eeeeee;\">\n        ${item.json.material_code} - ${item.json.name}\n      </td>\n      <td style=\"padding:10px;text-align:right;border-bottom:1px solid #eeeeee;\">\n        ${item.json.quantity} ${item.json.unit}\n      </td>\n    </tr>\n  `).join('')\n}}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1712,
+        1248
+      ],
+      "id": "59ef8cdc-7b54-4637-b444-407ce9272c63",
+      "name": "Prepare Fields For Worker email"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Valid Approval?').first().json.worker_email }}",
+        "subject": "=[Material Flow] Resolution:  {{ $('Valid Approval?').first().json.transaction_number }}",
+        "message": "=\n<div style=\"margin:0;padding:30px 15px;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#252525;\">\n  <div style=\"max-width:600px;margin:0 auto;background:#ffffff;border-radius:8px;overflow:hidden;\">\n\n    <!-- Header -->\n    <div style=\"background:#252525;padding:24px 30px;\">\n      <div style=\"font-size:25px;font-weight:bold;color:#f28c28;\">\n        MaterialFlow\n      </div>\n      <div style=\"font-size:12px;color:#cccccc;margin-top:5px;\">\n        Inventory &amp; Procurement Management\n      </div>\n    </div>\n\n    <!-- Content -->\n    <div style=\"padding:30px;\">\n      <h2 style=\"margin:0 0 18px;font-size:21px;color:#252525;\">\n        Transaction Resolved\n      </h2>\n\n      <p style=\"font-size:14px;line-height:1.6;color:#555555;margin:0 0 20px;\">\n        Your submitted transaction has been reviewed by your manager.\n      </p>\n\n      <!-- Status -->\n      <div style=\"padding:18px;background:#f8f9fa;border:1px solid #e5e7eb;border-radius:6px;margin-bottom:24px;\">\n        <div style=\"font-size:11px;color:#777777;font-weight:bold;letter-spacing:1px;margin-bottom:8px;\">\n          DECISION\n        </div>\n        <div style=\"font-size:20px;font-weight:bold;color:{{ $json.status_color }};\">\n          {{ $json.status }}\n        </div>\n        <div style=\"font-size:13px;line-height:1.6;color:#555555;margin-top:10px;\">\n          {{ $json.status_message }}\n        </div>\n      </div>\n\n      <!-- Transaction Details -->\n      <div style=\"margin-bottom:24px;\">\n        <div style=\"font-size:12px;color:#777777;font-weight:bold;margin-bottom:10px;\">\n          TRANSACTION DETAILS\n        </div>\n        <table style=\"width:100%;border-collapse:collapse;font-size:13px;\">\n          <tr>\n            <td style=\"padding:10px 0;color:#777777;border-bottom:1px solid #eeeeee;\">\n              Transaction Number\n            </td>\n            <td style=\"padding:10px 0;text-align:right;font-weight:bold;color:#252525;border-bottom:1px solid #eeeeee;\">\n              {{ $json.transaction_number }}\n            </td>\n          </tr>\n          <tr>\n            <td style=\"padding:10px 0;color:#777777;\">\n              Status\n            </td>\n            <td style=\"padding:10px 0;text-align:right;font-weight:bold;color:{{ $json.status_color }};\">\n              {{ $json.status }}\n            </td>\n          </tr>\n        </table>\n      </div>\n\n<div style=\"margin-bottom:24px;\">\n  <div style=\"font-size:12px;color:#777777;font-weight:bold;margin-bottom:10px;\">\n    MATERIALS\n  </div>\n\n  <table style=\"width:100%;border-collapse:collapse;font-size:13px;\">\n    <thead>\n      <tr style=\"background:#f8f9fa;\">\n        <th style=\"padding:10px;text-align:left;color:#555555;\">Material</th>\n        <th style=\"padding:10px;text-align:right;color:#555555;\">Quantity</th>\n      </tr>\n    </thead>\n    <tbody>\n      {{ $json.materials_html }}\n    </tbody>\n  </table>\n</div>\n\n      <p style=\"font-size:13px;line-height:1.6;color:#777777;margin:0;\">\n        If you have questions about this decision, please contact your manager.\n      </p>\n    </div>\n\n    <!-- Footer -->\n    <div style=\"background:#252525;padding:18px 30px;text-align:center;\">\n      <div style=\"font-size:11px;color:#cccccc;\">\n        This is an automated notification from MaterialFlow.\n        Please do not reply to this email.\n      </div>\n    </div>\n\n  </div>\n</div>\n",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1936,
+        1248
+      ],
+      "id": "1146c761-de14-4796-9486-ca5b9412cb45",
+      "name": "Notify Worker",
+      "webhookId": "e9bc306b-4a70-428d-b11a-995b492b353d",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "0EI4tJoANSuEBRrK",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    ti.material_id,\n    m.material_code,\n    m.name,\n    m.unit,\n    ti.quantity\nFROM n8n_project_material_flow.transaction_items ti\nJOIN n8n_project_material_flow.materials m\n    ON m.id = ti.material_id\nWHERE ti.transaction_id = $1\nORDER BY ti.id;",
+        "options": {
+          "queryReplacement": "={{ [\n$json.transaction_id\n] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1488,
+        1248
+      ],
+      "id": "16761821-3303-414d-a533-c5ed1cedf316",
+      "name": "Get Transaction items",
+      "credentials": {
+        "postgres": {
+          "id": "eRXQMMqbJWZOFZvP",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Get Warehouse Manager').item.json.email }}",
+        "subject": "=[MaterialFlow] Approval Required – Transaction {{ $json.transaction_number }}",
+        "message": "=\n<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>MaterialFlow - Approval Required</title>\n</head>\n\n<body style=\"margin:0;padding:0;background-color:#f4f4f4;font-family:Arial,Helvetica,sans-serif;color:#333333;\">\n\n  <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background-color:#f4f4f4;padding:30px 10px;\">\n    <tr>\n      <td align=\"center\">\n\n        <table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:600px;width:100%;background-color:#ffffff;border-radius:8px;overflow:hidden;\">\n\n          <!-- Header -->\n          <tr>\n            <td style=\"background-color:#252525;padding:24px 30px;\">\n              <h1 style=\"margin:0;color:#ffffff;font-size:24px;\">\n                Material<span style=\"color:#f28c28;\">Flow</span>\n              </h1>\n              <p style=\"margin:6px 0 0;color:#cccccc;font-size:13px;\">\n                Inventory & Procurement Management\n              </p>\n            </td>\n          </tr>\n\n          <!-- Title -->\n          <tr>\n            <td style=\"padding:30px 30px 15px;\">\n              <h2 style=\"margin:0 0 10px;font-size:21px;color:#252525;\">\n                Approval Required\n              </h2>\n              <p style=\"margin:0;font-size:14px;line-height:1.6;color:#666666;\">\n                A transaction has been submitted and requires your review and approval.\n              </p>\n            </td>\n          </tr>\n\n          <!-- Transaction Information -->\n          <tr>\n            <td style=\"padding:15px 30px;\">\n              <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n                Transaction Information\n              </h3>\n\n              <table width=\"100%\" cellpadding=\"8\" cellspacing=\"0\" border=\"0\" style=\"font-size:14px;background-color:#f8f8f8;border-radius:5px;\">\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Transaction Number</td>\n                  <td style=\"font-weight:bold;color:#252525;\">\n                    {{ $json.transaction_number }}\n                  </td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Transaction Type</td>\n                  <td style=\"font-weight:bold;color:#252525;\">\n                    {{ $json.transaction_type.toUpperCase() }}\n                  </td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Department</td>\n                  <td>{{ $json.department }}</td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Submitted By</td>\n                  <td>{{ $json.employee_name }}</td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Date</td>\n                  <td>{{ $json.transaction_date }}</td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Additional Information -->\n          <tr>\n            <td style=\"padding:15px 30px;\">\n              <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n                Additional Information\n              </h3>\n\n              <table width=\"100%\" cellpadding=\"8\" cellspacing=\"0\" border=\"0\" style=\"font-size:14px;\">\n\n                {{ $json.supplier ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Supplier</td>\n                  <td>${$json.supplier}</td>\n                </tr>` : '' }}\n\n                {{ $json.requester ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Requester</td>\n                  <td>${$json.requester}</td>\n                </tr>` : '' }}\n\n                {{ $json.purchase_order ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Purchase Order</td>\n                  <td>${$json.purchase_order}</td>\n                </tr>` : '' }}\n\n                {{ $json.work_order ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Work Order</td>\n                  <td>${$json.work_order}</td>\n                </tr>` : '' }}\n\n              </table>\n\n              {{ $json.notes ? `\n              <div style=\"margin-top:12px;padding:12px;background-color:#fff8ef;border-left:3px solid #f28c28;\">\n                <p style=\"margin:0 0 5px;font-size:13px;font-weight:bold;color:#252525;\">Notes</p>\n                <p style=\"margin:0;font-size:14px;line-height:1.5;color:#555555;\">${$json.notes}</p>\n              </div>` : '' }}\n\n            </td>\n          </tr>\n\n          \n<!-- Materials -->\n<tr>\n  <td style=\"padding:15px 30px;\">\n    <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n      Materials\n    </h3>\n\n    <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"\n  style=\"font-size:14px;border-collapse:collapse;\">\n\n  <tr style=\"background-color:#252525;color:#ffffff;\">\n    <th align=\"left\" style=\"padding:10px 10px;\">Material</th>\n    <th align=\"center\" style=\"padding:10px 8px;\">Quantity</th>\n    <th align=\"left\" style=\"padding:10px 10px;\">Unit</th>\n  </tr>\n\n  {{ $json.items.length > 0 ? $json.items.map(item => `\n  <tr>\n    <td style=\"padding:10px 10px;border-bottom:1px solid #eeeeee;\">\n  ${item.name}\n  ${item.custom ? `\n    <span style=\"\n      display:inline-block;\n      margin-left:6px;\n      padding:3px 6px;\n      background-color:#fff3e0;\n      color:#c56a12;\n      font-size:10px;\n      font-weight:bold;\n      border-radius:3px;\n      vertical-align:middle;\n    \">NEW</span>\n  ` : ''}\n</td>\n    <td align=\"center\" style=\"padding:10px 8px;border-bottom:1px solid #eeeeee;\">\n      ${item.quantity}\n    </td>\n    <td style=\"padding:10px 10px;border-bottom:1px solid #eeeeee;\">\n      ${item.unit}\n    </td>\n  </tr>\n  `).join('') : `\n  <tr>\n    <td colspan=\"3\" align=\"center\" style=\"padding:15px;color:#888888;\">\n      No material details available.\n    </td>\n  </tr>\n  ` }}\n\n</table>\n  </td>\n</tr>\n\n          <!-- Approval Actions -->\n          <tr>\n            <td style=\"padding:25px 30px;background-color:#f8f8f8;text-align:center;\">\n\n              <h3 style=\"margin:0 0 10px;font-size:17px;color:#252525;\">\n                Review This Transaction\n              </h3>\n\n              <p style=\"margin:0 0 20px;font-size:13px;line-height:1.5;color:#777777;\">\n                Please review the transaction details before making a decision.\n              </p>\n\n              <table align=\"center\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n                <tr>\n                  <td align=\"center\" style=\"padding:0 6px;\">\n                    <a href=\"{{ $json.approve_url }}\"\n                       style=\"display:inline-block;padding:13px 28px;background-color:#238636;color:#ffffff;text-decoration:none;font-size:14px;font-weight:bold;border-radius:5px;\">\n                      Approve\n                    </a>\n                  </td>\n\n                  <td align=\"center\" style=\"padding:0 6px;\">\n                    <a href=\"{{ $json.reject_url }}\"\n                       style=\"display:inline-block;padding:13px 28px;background-color:#d73a49;color:#ffffff;text-decoration:none;font-size:14px;font-weight:bold;border-radius:5px;\">\n                      Reject\n                    </a>\n                  </td>\n                </tr>\n              </table>\n\n              <p style=\"margin:20px 0 0;font-size:12px;line-height:1.5;color:#999999;\">\n                You may be required to sign in before confirming your decision.\n              </p>\n\n            </td>\n          </tr>\n\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:20px 30px;background-color:#252525;text-align:center;\">\n              <p style=\"margin:0;color:#aaaaaa;font-size:12px;\">\n                This is an automated notification from MaterialFlow.\n              </p>\n              <p style=\"margin:6px 0 0;color:#777777;font-size:11px;\">\n                Please do not reply to this email.\n              </p>\n            </td>\n          </tr>\n\n        </table>\n\n      </td>\n    </tr>\n  </table>\n\n</body>\n</html>\n",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        4176,
+        448
+      ],
+      "id": "142a48a9-8c66-4075-a6e3-76ec60adc3cc",
+      "name": "Send a message no attachments",
+      "webhookId": "abafe885-9107-4acd-9514-7a183bc50e30",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "0EI4tJoANSuEBRrK",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Get Warehouse Manager').item.json.email }}",
+        "subject": "=[MaterialFlow] Approval Required – Transaction {{ $json.transaction_number }}",
+        "message": "=\n<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>MaterialFlow - Approval Required</title>\n</head>\n\n<body style=\"margin:0;padding:0;background-color:#f4f4f4;font-family:Arial,Helvetica,sans-serif;color:#333333;\">\n\n  <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background-color:#f4f4f4;padding:30px 10px;\">\n    <tr>\n      <td align=\"center\">\n\n        <table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:600px;width:100%;background-color:#ffffff;border-radius:8px;overflow:hidden;\">\n\n          <!-- Header -->\n          <tr>\n            <td style=\"background-color:#252525;padding:24px 30px;\">\n              <h1 style=\"margin:0;color:#ffffff;font-size:24px;\">\n                Material<span style=\"color:#f28c28;\">Flow</span>\n              </h1>\n              <p style=\"margin:6px 0 0;color:#cccccc;font-size:13px;\">\n                Inventory & Procurement Management\n              </p>\n            </td>\n          </tr>\n\n          <!-- Title -->\n          <tr>\n            <td style=\"padding:30px 30px 15px;\">\n              <h2 style=\"margin:0 0 10px;font-size:21px;color:#252525;\">\n                Approval Required\n              </h2>\n              <p style=\"margin:0;font-size:14px;line-height:1.6;color:#666666;\">\n                A transaction has been submitted and requires your review and approval.\n              </p>\n            </td>\n          </tr>\n\n          <!-- Transaction Information -->\n          <tr>\n            <td style=\"padding:15px 30px;\">\n              <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n                Transaction Information\n              </h3>\n\n              <table width=\"100%\" cellpadding=\"8\" cellspacing=\"0\" border=\"0\" style=\"font-size:14px;background-color:#f8f8f8;border-radius:5px;\">\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Transaction Number</td>\n                  <td style=\"font-weight:bold;color:#252525;\">\n                    {{ $json.transaction_number }}\n                  </td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Transaction Type</td>\n                  <td style=\"font-weight:bold;color:#252525;\">\n                    {{ $json.transaction_type.toUpperCase() }}\n                  </td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Department</td>\n                  <td>{{ $json.department }}</td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Submitted By</td>\n                  <td>{{ $json.employee_name }}</td>\n                </tr>\n                <tr>\n                  <td style=\"color:#777777;\">Date</td>\n                  <td>{{ $json.transaction_date }}</td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n\n          <!-- Additional Information -->\n          <tr>\n            <td style=\"padding:15px 30px;\">\n              <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n                Additional Information\n              </h3>\n\n              <table width=\"100%\" cellpadding=\"8\" cellspacing=\"0\" border=\"0\" style=\"font-size:14px;\">\n\n                {{ $json.supplier ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Supplier</td>\n                  <td>${$json.supplier}</td>\n                </tr>` : '' }}\n\n                {{ $json.requester ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Requester</td>\n                  <td>${$json.requester}</td>\n                </tr>` : '' }}\n\n                {{ $json.purchase_order ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Purchase Order</td>\n                  <td>${$json.purchase_order}</td>\n                </tr>` : '' }}\n\n                {{ $json.work_order ? `\n                <tr>\n                  <td width=\"40%\" style=\"color:#777777;\">Work Order</td>\n                  <td>${$json.work_order}</td>\n                </tr>` : '' }}\n\n              </table>\n\n              {{ $json.notes ? `\n              <div style=\"margin-top:12px;padding:12px;background-color:#fff8ef;border-left:3px solid #f28c28;\">\n                <p style=\"margin:0 0 5px;font-size:13px;font-weight:bold;color:#252525;\">Notes</p>\n                <p style=\"margin:0;font-size:14px;line-height:1.5;color:#555555;\">${$json.notes}</p>\n              </div>` : '' }}\n\n            </td>\n          </tr>\n\n          \n<!-- Materials -->\n<tr>\n  <td style=\"padding:15px 30px;\">\n    <h3 style=\"margin:0 0 12px;font-size:16px;color:#252525;\">\n      Materials\n    </h3>\n\n    <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"\n  style=\"font-size:14px;border-collapse:collapse;\">\n\n  <tr style=\"background-color:#252525;color:#ffffff;\">\n    <th align=\"left\" style=\"padding:10px 10px;\">Material</th>\n    <th align=\"center\" style=\"padding:10px 8px;\">Quantity</th>\n    <th align=\"left\" style=\"padding:10px 10px;\">Unit</th>\n  </tr>\n\n  {{ $json.items.length > 0 ? $json.items.map(item => `\n  <tr>\n    <td style=\"padding:10px 10px;border-bottom:1px solid #eeeeee;\">\n  ${item.name}\n  ${item.custom ? `\n    <span style=\"\n      display:inline-block;\n      margin-left:6px;\n      padding:3px 6px;\n      background-color:#fff3e0;\n      color:#c56a12;\n      font-size:10px;\n      font-weight:bold;\n      border-radius:3px;\n      vertical-align:middle;\n    \">NEW</span>\n  ` : ''}\n</td>\n    <td align=\"center\" style=\"padding:10px 8px;border-bottom:1px solid #eeeeee;\">\n      ${item.quantity}\n    </td>\n    <td style=\"padding:10px 10px;border-bottom:1px solid #eeeeee;\">\n      ${item.unit}\n    </td>\n  </tr>\n  `).join('') : `\n  <tr>\n    <td colspan=\"3\" align=\"center\" style=\"padding:15px;color:#888888;\">\n      No material details available.\n    </td>\n  </tr>\n  ` }}\n\n</table>\n  </td>\n</tr>\n\n          <!-- Approval Actions -->\n          <tr>\n            <td style=\"padding:25px 30px;background-color:#f8f8f8;text-align:center;\">\n\n              <h3 style=\"margin:0 0 10px;font-size:17px;color:#252525;\">\n                Review This Transaction\n              </h3>\n\n              <p style=\"margin:0 0 20px;font-size:13px;line-height:1.5;color:#777777;\">\n                Please review the transaction details before making a decision.\n              </p>\n\n              <table align=\"center\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n                <tr>\n                  <td align=\"center\" style=\"padding:0 6px;\">\n                    <a href=\"{{ $json.approve_url }}\"\n                       style=\"display:inline-block;padding:13px 28px;background-color:#238636;color:#ffffff;text-decoration:none;font-size:14px;font-weight:bold;border-radius:5px;\">\n                      Approve\n                    </a>\n                  </td>\n\n                  <td align=\"center\" style=\"padding:0 6px;\">\n                    <a href=\"{{ $json.reject_url }}\"\n                       style=\"display:inline-block;padding:13px 28px;background-color:#d73a49;color:#ffffff;text-decoration:none;font-size:14px;font-weight:bold;border-radius:5px;\">\n                      Reject\n                    </a>\n                  </td>\n                </tr>\n              </table>\n\n              <p style=\"margin:20px 0 0;font-size:12px;line-height:1.5;color:#999999;\">\n                You may be required to sign in before confirming your decision.\n              </p>\n\n            </td>\n          </tr>\n\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:20px 30px;background-color:#252525;text-align:center;\">\n              <p style=\"margin:0;color:#aaaaaa;font-size:12px;\">\n                This is an automated notification from MaterialFlow.\n              </p>\n              <p style=\"margin:6px 0 0;color:#777777;font-size:11px;\">\n                Please do not reply to this email.\n              </p>\n            </td>\n          </tr>\n\n        </table>\n\n      </td>\n    </tr>\n  </table>\n\n</body>\n</html>\n",
+        "options": {
+          "appendAttribution": false,
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "={{ Object.keys($binary).join(',') }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        4176,
+        256
+      ],
+      "id": "407a2c7e-cbbc-4770-810d-b18ba16f7bdb",
+      "name": "Send a message with attachments",
+      "webhookId": "abafe885-9107-4acd-9514-7a183bc50e30",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "0EI4tJoANSuEBRrK",
+          "name": "jphilip.dev"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "ab5ad352-6b72-4c5d-b683-69162bd07608",
+              "leftValue": "={{ $json.hasBinary }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3952,
+        352
+      ],
+      "id": "c4874b7d-dc8f-4d16-96fe-33f117559981",
+      "name": "Attachments?"
+    }
+  ],
+  "pinData": {
+    "Approvals (Get)": [
+      {
+        "json": {
+          "headers": {
+            "host": "automationabc.com",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            "accept-encoding": "gzip, br",
+            "accept-language": "en-GB,en;q=0.9,en-PH;q=0.8,en-US;q=0.7",
+            "cdn-loop": "cloudflare; loops=1",
+            "cf-connecting-ip": "112.198.162.41",
+            "cf-ipcountry": "PH",
+            "cf-ray": "a651ce1c3f0e236f-MNL",
+            "cf-visitor": "{\"scheme\":\"https\"}",
+            "cf-warp-tag-id": "7f729bac-e305-42e8-aa7f-15fc9f310795",
+            "connection": "keep-alive",
+            "cookie": "rl_page_init_referrer=RudderEncrypt%3AU2FsdGVkX1%2Bdh5GpxQN%2BxHipzEXPhW%2B7ZAHqzzaBaqY%3D; rl_page_init_referring_domain=RudderEncrypt%3AU2FsdGVkX19s%2BjeOsA13fVLYz6KuRwbAiR0g7ZvMyVo%3D; rl_anonymous_id=RudderEncrypt%3AU2FsdGVkX19bv338PhAAojS41UYCRhdC5qeTC4EYIGqQB5g5XhMIAjIMJdnCSCbeVMkuDxIcrzVoIovUVnDyOA%3D%3D; rl_group_id=RudderEncrypt%3AU2FsdGVkX18xjm9opuMVS7hJ9g7i66PgC7sU%2FlA71S8%3D; rl_group_trait=RudderEncrypt%3AU2FsdGVkX1%2Bze661plRLldRWIF8gG2Gxw8Ed1%2FbVDY4%3D; rl_user_id=RudderEncrypt%3AU2FsdGVkX19eArU20WO%2BNEUfrQWk0HPxZdt1igLcbmJ2OHX64YkoFZ9yFb6FNa4a3xFWMZFfjc0ZGfRzO1ZtMHN8E3JWCm%2FOQMAFDkc14Wdrc1QMLc%2Fe%2BMiMSIYespQ310x%2F5iSsXuUyAhbajlPv6wG9ywDeuhgYWdAQyKs0F6U%3D; rl_trait=RudderEncrypt%3AU2FsdGVkX19KmlTFSahwR2rcnxHULW33nKFc8lK2e7PJawcafVylCqcJ4TrWjTdn9wsNOqau631QcbNyfWsqHF3GzuhPSxFhjvLVXh2yzezsGf%2BSkw4JDn8DPJeDSB713YzkOu45Xpj3On65%2BpIUHP5Lq%2Bq%2BsSACCdUWM51DbF7M5PHCCetLMP9RpyrzZ%2F%2FKuYc40BMGmbYPHScO%2Bvkauw%3D%3D; rl_session=RudderEncrypt%3AU2FsdGVkX19epT1ppzmISlSKE7dIVX0mvVR90QJo1hAwZ87fXSupjrn8Q1cUSMheCqfBbc4jRX028ajhoXHhuEEnbTzAXybqCgELFqn0%2BohVdOHE3z%2FvB4SRj9TKna1GTNq%2FRVRwGpwFJ7%2FCYNCE6Q%3D%3D; ph_phc_kMstNfAgBcBkWSh6KdsgN09heqqNe5VNmalHP1Ni9Q4_posthog=%7B%22%24device_id%22%3A%2201a1b008-eaa8-7218-806f-4951e51a7aba%22%2C%22distinct_id%22%3A%222946da10cb32e17d3b3d7a3c04192a077fcba729acc5f6701353d5a127ca434e%23704782c5-4de4-480f-b40c-d5450d87ec8a%22%2C%22%24sesid%22%3A%5B1793963538597%2C%2201a1b08f-38b6-7885-8966-694976e36213%22%2C1793963538597%5D%2C%22%24epp%22%3Atrue%2C%22%24initial_person_info%22%3A%7B%22r%22%3A%22%24direct%22%2C%22u%22%3A%22https%3A%2F%2Fn8n.automationabc.com%2Fhome%2Fvariables%22%7D%2C%22%24user_state%22%3A%22identified%22%7D; sessionId=2e2bc85d-0394-4126-accb-abce88e7e310",
+            "priority": "u=0, i",
+            "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\"",
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": "\"Windows\"",
+            "sec-fetch-dest": "document",
+            "sec-fetch-mode": "navigate",
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-user": "?1",
+            "upgrade-insecure-requests": "1",
+            "x-forwarded-for": "112.198.162.41",
+            "x-forwarded-proto": "https"
+          },
+          "params": {},
+          "query": {
+            "token": "bac5a55887dc8c5ec750cd30c1dd6c36"
+          },
+          "body": {},
+          "webhookUrl": "https://automationabc.com/webhook/material-flow/api/approval",
+          "executionMode": "production"
+        },
+        "pairedItem": {
+          "item": 0
+        }
+      }
+    ],
+    "Submit Form (Post)": [
+      {
+        "json": {
+          "headers": {
+            "host": "automationabc.com",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+            "content-length": "1246",
+            "accept": "*/*",
+            "accept-encoding": "gzip, br",
+            "accept-language": "en-GB,en;q=0.9,en-PH;q=0.8,en-US;q=0.7",
+            "cdn-loop": "cloudflare; loops=1",
+            "cf-connecting-ip": "112.198.162.41",
+            "cf-ipcountry": "PH",
+            "cf-ray": "a6590779bdb01879-CGY",
+            "cf-visitor": "{\"scheme\":\"https\"}",
+            "cf-warp-tag-id": "22d7dcd4-1a10-41b6-af2e-552e47d08a7f",
+            "connection": "keep-alive",
+            "content-type": "multipart/form-data; boundary=----WebKitFormBoundarydSXWgWtYGdGJkHQf",
+            "origin": "null",
+            "priority": "u=1, i",
+            "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\"",
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": "\"Windows\"",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "cross-site",
+            "x-forwarded-for": "112.198.162.41",
+            "x-forwarded-proto": "https"
+          },
+          "params": {},
+          "query": {},
+          "body": {
+            "transaction_type": "receiving",
+            "employee_id": "1001",
+            "employee_pin": "123456",
+            "department": "warehouse",
+            "supplier": "123",
+            "requester": "",
+            "purchase_order": "123",
+            "work_order": "",
+            "date": "2026-12-06",
+            "notes": "",
+            "items": "[{\"id\":\"5\",\"material_code\":\"MAT-00005\",\"name\":\"Stainless Steel Sheet\",\"unit\":\"pcs\",\"quantity\":1}]"
+          },
+          "webhookUrl": "https://automationabc.com/webhook/material-flow/api/transactions",
+          "executionMode": "production"
+        },
+        "pairedItem": {
+          "item": 0
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Get Materials": {
+      "main": [
+        [
+          {
+            "node": "Aggregate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate": {
+      "main": [
+        [
+          {
+            "node": "Cache Materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse cache": {
+      "main": [
+        [
+          {
+            "node": "Return Materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cache Materials": {
+      "main": [
+        [
+          {
+            "node": "Return Materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Cache": {
+      "main": [
+        [
+          {
+            "node": "Have Cache?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Have Cache?": {
+      "main": [
+        [
+          {
+            "node": "Parse cache",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return Materials": {
+      "main": [
+        []
+      ]
+    },
+    "Get Materials (Get)": {
+      "main": [
+        [
+          {
+            "node": "Get Cache",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input fields": {
+      "main": [
+        [
+          {
+            "node": "Valid Fields?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Submit Form (Post)": {
+      "main": [
+        [
+          {
+            "node": "Parse Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Fields?": {
+      "main": [
+        [
+          {
+            "node": "Validate Employee",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Field Error (400)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Employee": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Receiving?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Unauthorized (403)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid materials?": {
+      "main": [
+        [
+          {
+            "node": "Create rcv transaction",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return duplicate material (409)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create new materials": {
+      "main": [
+        [
+          {
+            "node": "Valid materials?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group materials": {
+      "main": [
+        [
+          {
+            "node": "Create new materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receiving?": {
+      "main": [
+        [
+          {
+            "node": "Group materials",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Validate Materials",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Items": {
+      "main": [
+        [
+          {
+            "node": "Create transaction items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create transaction items": {
+      "main": [
+        [
+          {
+            "node": "Limit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Approval Token": {
+      "main": [
+        [
+          {
+            "node": "Generate Rejection Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Rejection Token": {
+      "main": [
+        [
+          {
+            "node": "Save Hash",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Limit": {
+      "main": [
+        [
+          {
+            "node": "Transaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create rcv transaction": {
+      "main": [
+        [
+          {
+            "node": "Prepare Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create iss transaction": {
+      "main": [
+        [
+          {
+            "node": "Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transaction": {
+      "main": [
+        [
+          {
+            "node": "Get Warehouse Manager",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Hash": {
+      "main": [
+        [
+          {
+            "node": "Expose Binary Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Materials": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Material Fields",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Not Allowed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Material Fields": {
+      "main": [
+        [
+          {
+            "node": "Create iss transaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Error": {
+      "main": [
+        [
+          {
+            "node": "Return Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Created?": {
+      "main": [
+        [
+          {
+            "node": "Limit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Fields": {
+      "main": [
+        [
+          {
+            "node": "Attachments?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approvals (Get)": {
+      "main": [
+        [
+          {
+            "node": "Validate Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Token": {
+      "main": [
+        [
+          {
+            "node": "Valid Format?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Format?": {
+      "main": [
+        [
+          {
+            "node": "Validate Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Token Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Approval": {
+      "main": [
+        [
+          {
+            "node": "Valid Approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Approval?": {
+      "main": [
+        [
+          {
+            "node": "Issuance or Receiving",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Fields for error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Fields for error": {
+      "main": [
+        [
+          {
+            "node": "Error Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Page": {
+      "main": [
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Warehouse Manager": {
+      "main": [
+        [
+          {
+            "node": "Generate Approval Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Fields for UI": {
+      "main": [
+        [
+          {
+            "node": "HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Issuance Action": {
+      "main": [
+        [
+          {
+            "node": "Approve Issuance",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Issuance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Issuance or Receiving": {
+      "main": [
+        [
+          {
+            "node": "Issuance Action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Receiving Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Success?": {
+      "main": [
+        [
+          {
+            "node": "Connector",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Fields for error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receiving Action": {
+      "main": [
+        [
+          {
+            "node": "Approve Receiving",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Receiving",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject Issuance": {
+      "main": [
+        [
+          {
+            "node": "Success?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve Issuance": {
+      "main": [
+        [
+          {
+            "node": "Connector",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve Receiving": {
+      "main": [
+        [
+          {
+            "node": "Success?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject Receiving": {
+      "main": [
+        [
+          {
+            "node": "Connector",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Script": {
+      "main": [
+        [
+          {
+            "node": "Style",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Style": {
+      "main": [
+        [
+          {
+            "node": "HTML1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Form (Get)": {
+      "main": [
+        [
+          {
+            "node": "Script",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML1": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Body": {
+      "main": [
+        [
+          {
+            "node": "Validate Input fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expose Binary Files": {
+      "main": [
+        [
+          {
+            "node": "Prepare Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Connector": {
+      "main": [
+        [
+          {
+            "node": "Get Transaction items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Fields For Worker email": {
+      "main": [
+        [
+          {
+            "node": "Notify Worker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Worker": {
+      "main": [
+        [
+          {
+            "node": "Prepare Fields for UI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Transaction items": {
+      "main": [
+        [
+          {
+            "node": "Prepare Fields For Worker email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message no attachments": {
+      "main": [
+        [
+          {
+            "node": "Return Transaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message with attachments": {
+      "main": [
+        [
+          {
+            "node": "Return Transaction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attachments?": {
+      "main": [
+        [
+          {
+            "node": "Send a message with attachments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send a message no attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "d66fcf47-0b61-4ef7-8f9c-0deaac4e7bff",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "1fbd8342f09182b49d85a9c75b180d46bc9cd7e7b9d41cfd6c15ba9b92aaf748"
+  },
+  "nodeGroups": [],
+  "id": "fG3kwSL50oONS8qo",
+  "tags": []
+}
